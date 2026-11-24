@@ -35,6 +35,8 @@ function schemas(contactsDs, productsDs) {
         'Order Date': { date: {} },
         From: { rich_text: {} },
         'WhatsApp Order ID': { rich_text: {} },
+        Amount: { number: { format: 'number' } },
+        Due: { date: {} },
       },
     },
   };
@@ -205,7 +207,9 @@ function createLogger(getCfg, saveCfg) {
         properties: {
           Order: { title: txt(ev.title) },
           ...(p.db === 'contacts' ? { Customer: { relation: [{ id: p.pageId }] } } : {}),
-          Items: { rich_text: txt(ev.text) },
+          Items: { rich_text: txt(ev.itemsText || ev.text) },
+          ...(ev.amount ? { Amount: { number: ev.amount } } : {}),
+          ...(ev.due ? { Due: { date: { start: ev.due } } } : {}),
           Status: { select: { name: 'New' } },
           'Order Date': { date: { start: today() } },
           From: { rich_text: txt(info.name || chatId) },
@@ -214,7 +218,39 @@ function createLogger(getCfg, saveCfg) {
       });
       const undo = await append(p.pageId, [callout('🧾', `Order logged: ${ev.title} · ${stamp()}`, 'orange_background')]);
       await touch(p.pageId);
-      return { url: page.url, undo: [{ page: page.id }, ...undo] };
+      return { url: page.url, undo: [{ page: page.id }, ...undo], orderPage: page.id };
+    },
+
+    // A follow-up to an earlier order: more of it, a new quantity, or a cancellation.
+    async orderChange(chatId, info, ev) {
+      const target = ev.target;
+      const page = await n().pages.retrieve({ page_id: target.orderPage });
+      const old = page.properties?.Items?.rich_text?.map((r) => r.plain_text).join('') || '';
+      const items = ev.itemsText || ev.text;
+      const props = ev.change === 'cancel' ? { Status: { select: { name: 'Cancelled' } } }
+        : { Items: { rich_text: txt(ev.change === 'add' ? `${old}; ${items}` : items) }, ...(ev.due ? { Due: { date: { start: ev.due } } } : {}) };
+      await n().pages.update({ page_id: target.orderPage, properties: props });
+      const label = { add: 'Added', replace: 'Changed', cancel: 'Cancelled' }[ev.change];
+      const undo = await append(target.orderPage, [callout('✏️', `${label}: "${ev.text}" · ${stamp()}`, 'gray_background')]);
+      const p = await person(chatId, info);
+      undo.push(...(await append(p.pageId, [callout('🧾', `Order ${label.toLowerCase()}: ${ev.title} · ${stamp()}`, 'orange_background')])));
+      await touch(p.pageId);
+      return { url: page.url, undo, orderPage: target.orderPage };
+    },
+
+    // A note on another page (e.g. a document that belongs to an order).
+    async note(pageId, text) {
+      return append(pageId, [callout('📎', `${text} · ${stamp()}`, 'gray_background')]);
+    },
+
+    // A follow-up to an earlier meeting request: new time, or cancelled.
+    async meetingChange(chatId, info, ev) {
+      const p = await person(chatId, info);
+      const cancel = ev.change === 'cancel';
+      const when = ev.when ? ` — ${ev.when.replace('T', ' ').slice(0, 16)}` : '';
+      const undo = await append(p.pageId, [{ type: 'to_do', to_do: { rich_text: txt(`📅 ${cancel ? 'Meeting cancelled' : `Meeting moved${when}`}: "${ev.title}" · ${stamp()}`), checked: cancel } }]);
+      await touch(p.pageId, cancel ? { 'Meeting Date': { date: null } } : ev.when ? { 'Meeting Date': { date: { start: ev.when } } } : {});
+      return { url: p.url, undo };
     },
 
     async product(chatId, info, ev) {

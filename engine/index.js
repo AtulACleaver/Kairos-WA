@@ -9,7 +9,8 @@ const config = require('./config');
 const openwa = require('./openwa');
 const epsilon = require('./epsilon');
 const notion = require('./notion');
-const { classify, parseWhen } = require('./classify');
+const { classify, parseWhen, norm, title: titleOf } = require('./classify');
+const { extract, itemsText } = require('./extract');
 const { mergeContacts, digits } = require('./contacts');
 const { windowFor, closeWindow, catchUpSince, slim, newerVersion } = require('./sync');
 
@@ -34,6 +35,7 @@ const outbox = config.store('outbox.json', []); // filings that failed or wait f
 const buffer = config.store('pause-buffer.json', {}); // pause window id -> [{ chatId, m }] received while paused
 const docIndex = config.store('documents.json', {}); // sha256 -> { chatId, localPath, at }: skip duplicate files
 const alive = config.store('alive.json', { at: null }); // heartbeat: how long Kairos was off
+const learned = config.store('learned.json', []); // [{ label, text, at }] corrections from "Re-file as…"
 const seen = new Set(seenStore.data);
 for (const j of outbox.data) delete j.running;
 
@@ -106,6 +108,7 @@ function snapshot() {
     waEngine: cfg.waEngine,
     notion: n ? { workspace: n.workspace, ready: !!n.dbs, parent: n.parent?.title, homeUrl: n.homeUrl, dbs: n.dbs && Object.fromEntries(Object.entries(n.dbs).map(([k, v]) => [k, v.url])) } : null,
     epsilon: { ...epsilon.status(), enabled: cfg.epsilon.enabled },
+    smart: { ...epsilon.smartStatus(), enabled: cfg.smart.enabled },
     paused: cfg.paused,
     pauses: pauseSummary(),
     stats: cfg.stats,
@@ -115,6 +118,7 @@ function snapshot() {
     outbox: outboxSummary(),
     update: state.update,
     digest: cfg.digest,
+    learned: learned.data.length,
     activity: activity.data.slice(0, 80),
   };
 }
@@ -373,7 +377,12 @@ async function runJob(job) {
   if (job.file?.duplicate) return { note: `Same file as one received ${new Date(job.file.duplicate).toLocaleDateString()} — not filed twice` };
   if (!cfg.notion?.dbs) throw Object.assign(new Error('Waiting for Notion'), { waiting: true });
   const file = job.file && { ...job.file, buffer: fs.readFileSync(job.file.localPath) };
-  return fileToNotion(job.ev.kind, job.chatId, job.who, job.ev, file);
+  const r = await fileToNotion(job.ev.method || job.ev.kind, job.chatId, job.who, job.ev, file);
+  // A document that belongs to an earlier order also gets a pointer on that order's page.
+  if (job.ev.attachTo?.orderPage && job.file) {
+    try { r.undo = [...(r.undo || []), ...(await logger.note(job.ev.attachTo.orderPage, `${job.file.name} received — see ${job.who.name || 'the contact'}'s page`))]; } catch (e) { log('attach', e.message); }
+  }
+  return r;
 }
 
 const running = new Set();
@@ -383,7 +392,7 @@ async function attempt(job) {
   try {
     const r = await runJob(job);
     outbox.data = outbox.data.filter((j) => j.id !== job.id);
-    patchActivity(job.id, { pending: false, error: null, note: r.note || null, notionUrl: r.url || null, undo: r.undo || [] });
+    patchActivity(job.id, { pending: false, error: null, note: r.note || null, notionUrl: r.url || null, undo: r.undo || [], orderPage: r.orderPage || null });
   } catch (e) {
     if (!outbox.data.includes(job)) outbox.data.push(job);
     if (e.waiting) {
@@ -414,21 +423,59 @@ function retryOutbox(force) {
 
 async function handleMessage(chatId, who, m) {
   const useModel = cfg.epsilon.enabled && epsilon.installed();
-  const ev = await classify(m, useModel ? epsilon.embed : null);
+  const ev = await classify(m, useModel ? epsilon.embed : null, learned.data);
   const mode = who.mode || 'all';
   if (mode === 'everything' && ev.kind === 'noise' && ['epsilon', 'rules'].includes(ev.reason)) Object.assign(ev, { kind: 'important', title: (m.body || '').trim().split('\n')[0].slice(0, 90) });
   if (mode === 'docs' && ev.kind !== 'document') ev.kind = 'noise';
+
+  // Smart reading (optional small chat model): double-checks the kind, pulls out details, and
+  // spots follow-ups to earlier items. Messages the free rules are sure about never reach it.
+  const context = recentItems(chatId);
+  if (cfg.smart.enabled && epsilon.smartInstalled() && (m.body || '').trim() && !SURE.has(ev.reason) && mode !== 'docs') {
+    try { applyDetails(ev, await extract(m.body, context, epsilon.smartChat), context, m); } catch (e) { log('smart', e.message); }
+  }
   if (ev.kind === 'noise') { cfg.stats.noise++; config.save(); broadcast('stats', cfg.stats); return; }
 
   ev.text = m.body || '';
   cfg.stats.logged++;
   const key = { document: 'documents', meeting: 'meetings', order: 'orders' }[ev.kind];
-  if (key) cfg.stats[key]++;
+  if (key && !ev.change) cfg.stats[key]++; // a change to an earlier order isn't a new order
   config.save();
   broadcast('stats', cfg.stats);
 
-  const entry = addActivity({ kind: ev.kind, chatId, name: who.name || who.number, title: ev.title, when: ev.when || null, text: ev.text.slice(0, 2000), msgAt: m.timestamp || nowS(), pending: true });
+  const entry = addActivity({ kind: ev.kind, chatId, name: who.name || who.number, title: ev.title, when: ev.when || null, text: ev.text.slice(0, 2000), msgAt: m.timestamp || nowS(), pending: true, items: ev.itemsText || null, amount: ev.amount || null, change: ev.change || null, changes: ev.target?.title || null });
   await attempt({ id: entry.id, chatId, who: { ...who }, ev, msg: slim(m), attempts: 0, nextAt: 0 });
+}
+
+// Free decisions the model never second-guesses: media types, small talk, OTPs, user corrections.
+const SURE = new Set(['sticker', 'reaction', 'revoked', 'call', 'audio', 'voice', 'ptt', 'location', 'contact', 'poll', 'unknown', 'masked', 'uncaptioned media', 'small talk', 'otp', 'learned']);
+// Set from scripts/eval.js results: whether the chat model's kind replaces the rules/Epsilon kind.
+const SMART_DECIDES_KIND = true;
+
+// The last few things filed for this chat (oldest first), so follow-ups can point at them.
+function recentItems(chatId) {
+  return activity.data
+    .filter((a) => a.chatId === chatId && ['order', 'meeting', 'important'].includes(a.kind) && Date.now() - new Date(a.at) < 14 * 86400_000)
+    .slice(0, 5).reverse()
+    .map((a) => ({ id: a.id, kind: a.kind, title: a.title, orderPage: a.orderPage || null }));
+}
+
+function applyDetails(ev, d, context, m) {
+  if (SMART_DECIDES_KIND && d.kind && ev.kind !== 'document' && !ev.learned) {
+    ev.kind = d.kind;
+    if (d.kind !== 'noise') ev.title ||= titleOf(m.body, d.kind);
+  }
+  if (ev.kind === 'noise') return;
+  if (d.items.length) ev.itemsText = itemsText(d.items);
+  if (d.amount) ev.amount = d.amount;
+  const when = d.when && parseWhen(d.when, new Date((m.timestamp || nowS()) * 1000));
+  if (when) { if (ev.kind === 'meeting') ev.when = when; ev.due = when.slice(0, 10); }
+  if (ev.kind === 'meeting' && !ev.when) ev.when = parseWhen(m.body || '', new Date((m.timestamp || nowS()) * 1000));
+  const t = d.link !== null ? context[d.link] : null;
+  if (!t) return;
+  if (ev.kind === 'order' && t.kind === 'order' && t.orderPage) Object.assign(ev, { change: d.change, method: 'orderChange', target: { orderPage: t.orderPage, title: t.title } });
+  else if (ev.kind === 'meeting' && t.kind === 'meeting') Object.assign(ev, { change: d.change, method: 'meetingChange', target: { title: t.title } });
+  else if (ev.kind === 'document' && t.kind === 'order' && t.orderPage) ev.attachTo = { orderPage: t.orderPage };
 }
 
 // Moves an already-filed item to another kind (or drops it as noise), undoing its Notion blocks.
@@ -437,6 +484,7 @@ async function refile(id, kind) {
   if (!e) throw Object.assign(new Error('Item not found'), { status: 404 });
   if (!['meeting', 'order', 'important', 'noise'].includes(kind) || e.kind === 'document') throw Object.assign(new Error('This item cannot be re-filed'), { status: 400 });
   if (e.pending) throw Object.assign(new Error('Still syncing — try again in a moment'), { status: 409 });
+  learn(e.text || e.title, kind);
   if (cfg.notion?.dbs && e.undo?.length) await logger.undo(e.undo);
   const counter = { meeting: 'meetings', order: 'orders' };
   if (counter[e.kind]) cfg.stats[counter[e.kind]] = Math.max(0, cfg.stats[counter[e.kind]] - 1);
@@ -458,6 +506,18 @@ async function refile(id, kind) {
   patchActivity(id, { kind, when: ev.when, undo: [], notionUrl: null, pending: true });
   await attempt({ id, chatId: e.chatId, who, ev, msg: { id: e.msgId }, attempts: 0, nextAt: 0 });
   return activity.data.find((a) => a.id === id);
+}
+
+// Remembers a correction so the same (or a near-identical) message is sorted this way next time.
+function learn(text, kind) {
+  const label = kind === 'important' ? 'important' : kind; // meeting | order | important | noise
+  if (!text || !['meeting', 'order', 'important', 'noise'].includes(label)) return;
+  const n = norm(text);
+  learned.data = learned.data.filter((l) => norm(l.text) !== n);
+  learned.data.push({ label, text: String(text).slice(0, 500), at: new Date().toISOString() });
+  learned.data = learned.data.slice(-500);
+  learned.save();
+  broadcast('learned', { count: learned.data.length });
 }
 
 // --- pause windows ------------------------------------------------------------------------
@@ -736,7 +796,10 @@ const routes = {
     return (await notion.connect(cfg.notion.token)).pages;
   },
   'POST /api/epsilon/install': () => { epsilon.install((s) => broadcast('epsilon', { ...s, enabled: cfg.epsilon.enabled })); return epsilon.status(); },
+  'POST /api/smart/install': () => { epsilon.installSmart((s) => broadcast('smart', { ...s, enabled: cfg.smart.enabled })); return epsilon.smartStatus(); },
+  'POST /api/smart/enabled': ({ enabled }) => { cfg.smart.enabled = !!enabled; config.save(); return { enabled: cfg.smart.enabled }; },
   'POST /api/epsilon/enabled': ({ enabled }) => { cfg.epsilon.enabled = !!enabled; config.save(); return { enabled: cfg.epsilon.enabled }; },
+  'POST /api/learned/forget': () => { learned.data = []; learned.save(); return { learned: 0 }; },
   'POST /api/digest': ({ on }) => { cfg.digest = !!on; config.save(); return { digest: cfg.digest }; },
   'POST /api/update/check': async () => { await checkUpdate(); return { update: state.update }; },
   'GET /api/diagnostics': () => ({ text: diagnostics() }),
@@ -823,7 +886,7 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   log('shutting down');
-  for (const s of [activity, seenStore, outbox, buffer, docIndex, alive]) s.flush();
+  for (const s of [activity, seenStore, outbox, buffer, docIndex, alive, learned]) s.flush();
   // Graceful stop closes the browser and flushes the WhatsApp profile; boot restarts it (everLinked).
   if (cfg.sessionId) await wa.post(`/api/sessions/${cfg.sessionId}/stop`, null, { timeout: 8000 }).catch(() => {});
   await openwa.stop();

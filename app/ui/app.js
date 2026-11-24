@@ -330,6 +330,14 @@ const VIEWS = {
           ${e.phase === 'ready' ? `<label class="switch"><input type="checkbox" data-toggle="epsilon" ${e.enabled ? 'checked' : ''} /><span></span></label>` : `<button class="btn small" data-act="epsilon" ${e.phase === 'installing' ? 'disabled' : ''}>Install</button>`}</div>
       </div>
       <div class="card mt">
+        <h2>Smart reading · small chat model</h2>
+        <p class="sub">A small on-device model (${esc(s.smart.model)}) reads each message that matters: it double-checks the type, fills in order items, quantities, amounts and dates, and notices follow-ups like “make it 30 instead” or “cancel that order”, updating the earlier item instead of adding a new one. Offline; loads only when a message arrives. Every detail is checked against the message text, so it can't make things up.</p>
+        ${s.smart.phase === 'installing' ? `<div class="progress"><i style="width:${Math.round(s.smart.progress * 100)}%"></i></div><p class="hint">Downloading… ${Math.round(s.smart.progress * 100)}%</p>` : ''}
+        ${s.smart.phase === 'error' ? `<p class="err mt">${esc(s.smart.error)}</p>` : ''}
+        <div class="set"><div class="t"><b>${s.smart.phase === 'ready' ? 'Installed' : 'Not installed'}</b><small>${s.smart.phase === 'ready' ? (s.smart.loaded ? 'Loaded right now' : 'Sleeping until the next message') : `About ${s.smart.mb ? (s.smart.mb / 1000).toFixed(1) + ' GB' : '1 GB'} download. Without it Kairos uses rules and Epsilon only.`}</small></div>
+          ${s.smart.phase === 'ready' ? `<label class="switch"><input type="checkbox" data-toggle="smart" ${s.smart.enabled ? 'checked' : ''} /><span></span></label>` : `<button class="btn small" data-act="smart" ${s.smart.phase === 'installing' ? 'disabled' : ''}>Install</button>`}</div>
+      </div>
+      <div class="card mt">
         <h2>WhatsApp engine</h2>
         <p class="sub">How Kairos connects. Each engine keeps its own login, so switching needs one QR scan (switching back usually doesn't).</p>
         ${[['whatsapp-web.js', 'Standard', 'Runs WhatsApp Web in a hidden browser. Can check chats for messages missed while Kairos was off (up to 7 days back).'],
@@ -340,6 +348,7 @@ const VIEWS = {
       <div class="card mt">
         ${S.loginItem === null ? '' : `<div class="set"><div class="t"><b>Start ${BROWSER || MAC ? 'at login' : 'with Windows'}</b><small>Kairos starts quietly in the background and keeps watching after a restart.</small></div><label class="switch"><input type="checkbox" data-toggle="login" ${S.loginItem ? 'checked' : ''} /><span></span></label></div>`}
         <div class="set"><div class="t"><b>Pause monitoring</b><small>Stop logging without unlinking WhatsApp.</small></div><label class="switch"><input type="checkbox" data-toggle="pause" ${s.paused ? 'checked' : ''} /><span></span></label></div>
+        <div class="set"><div class="t"><b>Learned from your corrections</b><small>${s.learned ? `${s.learned} message${s.learned > 1 ? 's' : ''} you re-filed. Kairos sorts the same or near-identical messages your way.` : 'When you use “Re-file as…” in Activity, Kairos remembers it here.'}</small></div>${s.learned ? `<button class="btn small ghost" data-act="forget" ${S.busy.forget ? 'disabled' : ''}>Forget all</button>` : ''}</div>
         <div class="set"><div class="t"><b>Daily summary</b><small>A 9 AM notification: today's meetings, new orders, documents and notes. Skipped on quiet days.</small></div><label class="switch"><input type="checkbox" data-toggle="digest" ${s.digest ? 'checked' : ''} /><span></span></label></div>
         <div class="set"><div class="t"><b>Documents folder</b><small>${esc(s.docsDir)} — sorted by contact and month.</small></div><button class="btn small ghost" data-act="docs">${icon('folder', 14)} Open</button></div>
       </div>
@@ -375,6 +384,7 @@ function evRow(a) {
   return `<div class="ev ${esc(a.kind)}"><div class="ico">${icon(a.kind in I ? a.kind : 'important', 18)}</div><div class="body">
     <b>${esc(KIND[a.kind] || a.kind)}</b> <span class="muted">from ${esc(a.name)}</span>
     <p>${esc(a.title)}${when}</p>
+    ${a.items || a.amount || a.change ? `<div class="details">${a.change ? `<span class="pill">${esc({ add: 'Added to', replace: 'Changed', cancel: 'Cancelled' }[a.change] || a.change)}${a.changes ? `: ${esc(a.changes)}` : ''}</span>` : ''}${a.items ? `<span>${icon('order', 13)} ${esc(a.items)}</span>` : ''}${a.amount ? `<span>₹${Number(a.amount).toLocaleString('en-IN')}</span>` : ''}</div>` : ''}
     <div class="meta"><time>${ago(a.at)}</time>
       ${a.notionUrl ? `<button class="link" data-ext="${esc(a.notionUrl)}">${icon('external', 12)} Notion</button>` : ''}
       ${a.localPath ? `<button class="link" data-reveal="${esc(a.localPath)}">${icon('folder', 12)} Show file</button>` : ''}
@@ -475,12 +485,14 @@ document.addEventListener('click', async (e) => {
     case 'notion-pages': return busy('npages', async () => { S.pages = await api('GET', '/api/notion/pages'); });
     case 'notion-off': return busy('noff', async () => { await api('POST', '/api/notion/disconnect'); S.snap.notion = null; S.pages = null; });
     case 'epsilon': return busy('eps', () => api('POST', '/api/epsilon/install'));
+    case 'smart': return busy('smart', () => api('POST', '/api/smart/install'));
     case 'docs': return K.open(S.snap.docsDir);
     case 'stop': return busy('stop', async () => { await api('POST', '/api/shutdown'); toast('Kairos stopped. Open the Kairos app to start it again.'); });
     case 'resume': return busy('resume', async () => { const r = await api('POST', '/api/pause', { paused: false }); Object.assign(S.snap, r); });
     case 'retry': return busy('retry', async () => { S.snap.outbox = await api('POST', '/api/outbox/retry'); toast('Retrying now'); });
     case 'catchup': return busy('catchup', async () => { await api('POST', '/api/catchup'); toast(S.snap.waEngine === 'baileys' ? 'WhatsApp replays missed messages itself on this engine' : 'Checking watched chats for missed messages…'); });
     case 'export': return busy('export', exportCsv);
+    case 'forget': return busy('forget', async () => { S.snap.learned = (await api('POST', '/api/learned/forget')).learned; toast('Corrections forgotten'); });
     case 'engine-ask': S.engineConfirm = d.engine; return render();
     case 'engine': return busy('engine', async () => {
       await api('POST', '/api/wa/engine', { engine: d.engine });
@@ -524,12 +536,13 @@ document.addEventListener('change', async (e) => {
       const kind = t.value;
       t.disabled = true;
       await api('POST', '/api/activity/refile', { id: t.dataset.refile, kind });
-      toast(kind === 'noise' ? 'Removed from Notion and counted as noise' : `Re-filed as ${KIND[kind]}`);
+      toast(kind === 'noise' ? 'Removed from Notion — Kairos will skip messages like this' : `Re-filed as ${KIND[kind]} — Kairos will remember`);
     }
     if (t.dataset.picksel) { S.pickSel = { ...S.pickSel, [t.dataset.picksel]: t.checked }; }
     if (t.dataset.toggle === 'digest') S.snap.digest = (await api('POST', '/api/digest', { on: t.checked })).digest;
 
     if (t.dataset.toggle === 'pause') { S.snap.paused = (await api('POST', '/api/pause', { paused: t.checked })).paused; render(); }
+    if (t.dataset.toggle === 'smart') S.snap.smart.enabled = (await api('POST', '/api/smart/enabled', { enabled: t.checked })).enabled;
     if (t.dataset.toggle === 'epsilon') S.snap.epsilon.enabled = (await api('POST', '/api/epsilon/enabled', { enabled: t.checked })).enabled;
     if (t.dataset.toggle === 'login') S.loginItem = await K.loginItem(t.checked);
   } catch (err) { toast(err.message, true); }
@@ -554,12 +567,14 @@ function stream() {
   });
   on('health', (h) => { Object.assign(S.snap, h); soft(); });
   on('update', (u) => { S.snap.update = u; soft(); });
+  on('learned', (l) => { S.snap.learned = l.count; if (S.view === 'settings') soft(); });
   on('activity-update', (a) => { const i = S.snap.activity.findIndex((x) => x.id === a.id); if (i >= 0) S.snap.activity[i] = a; else S.snap.activity.unshift(a); if (S.view === 'home' || S.view === 'activity') soft(); });
   on('activity-remove', ({ id }) => { S.snap.activity = S.snap.activity.filter((x) => x.id !== id); if (S.view === 'home' || S.view === 'activity') soft(); });
   on('digest', (d) => { if (!nativeNotifies && 'Notification' in window) new Notification('Kairos · Today', { body: d.text, icon: 'assets/icon.png' }); });
   on('contacts', (d) => { S.contactsLoading = d.loading; if (!d.loading) loadContacts(); else if (S.view === 'chats') renderList(); });
   on('person', (p) => toast(`Added to Notion ${p.db === 'employees' ? 'Employees' : 'Contacts'}`));
   on('stats', (st) => { S.snap.stats = st; if (S.view === 'home') soft(); });
+  on('smart', (x) => { S.snap.smart = x; if (S.view === 'settings') soft(); });
   on('epsilon', (e) => { S.snap.epsilon = e; if (S.view === 'settings' || S.view === 'home') render(); });
   on('activity', (a) => {
     S.snap.activity.unshift(a);

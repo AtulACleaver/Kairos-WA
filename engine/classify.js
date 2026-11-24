@@ -34,16 +34,25 @@ function ruleLabel(text) {
   return null;
 }
 
-// k-nearest-neighbour vote over the example bank. embed: async (texts) => unit vectors.
-let bank = null;
-async function knnLabel(text, embed, k = 3) {
-  if (!bank) {
-    const entries = Object.entries(EXAMPLES).flatMap(([label, xs]) => xs.map((x) => [label, x]));
-    const vecs = await embed(entries.map((e) => e[1]));
-    bank = entries.map(([label], i) => ({ label, v: vecs[i] }));
-  }
+// k-nearest-neighbour vote over the example bank plus the user's corrections.
+// embed: async (texts) => unit vectors. Vectors are cached per text, so a new correction costs one embed.
+const vecCache = new Map();
+async function vectors(texts, embed) {
+  const missing = [...new Set(texts.filter((t) => !vecCache.has(t)))];
+  if (missing.length) (await embed(missing)).forEach((v, i) => vecCache.set(missing[i], v));
+  return texts.map((t) => vecCache.get(t));
+}
+const dot = (a, b) => a.reduce((acc, x, i) => acc + x * b[i], 0);
+
+function bankEntries(learned) {
+  return [...Object.entries(EXAMPLES).flatMap(([label, xs]) => xs.map((text) => ({ label, text }))), ...learned];
+}
+
+async function knnLabel(text, embed, learned = [], k = 3) {
+  const entries = bankEntries(learned);
+  const vecs = await vectors(entries.map((e) => e.text), embed);
   const [v] = await embed([text]);
-  const top = bank.map((e) => ({ label: e.label, s: e.v.reduce((acc, x, i) => acc + x * v[i], 0) })).sort((a, b) => b.s - a.s).slice(0, k);
+  const top = entries.map((e, i) => ({ label: e.label, s: dot(vecs[i], v) })).sort((a, b) => b.s - a.s).slice(0, k);
   const votes = {};
   for (const t of top) votes[t.label] = (votes[t.label] || 0) + t.s;
   return Object.entries(votes).sort((a, b) => b[1] - a[1])[0][0];
@@ -54,8 +63,28 @@ function title(text, fallback) {
   return line.length > 90 ? line.slice(0, 87) + '…' : line;
 }
 
+const norm = (t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+const LEARNED_MATCH = 0.95; // cosine; e5-small puts unrelated sentences around 0.75–0.85
+
+// A correction the user made for this message (or a near-identical one) wins over every rule.
+async function learnedLabel(text, embed, learned) {
+  if (!learned.length) return null;
+  const n = norm(text);
+  const exact = learned.find((l) => norm(l.text) === n);
+  if (exact) return exact.label;
+  if (!embed) return null;
+  try {
+    const vecs = await vectors(learned.map((l) => l.text), embed);
+    const [v] = await embed([text]);
+    let best = null;
+    learned.forEach((l, i) => { const s = dot(vecs[i], v); if (s >= LEARNED_MATCH && (!best || s > best.s)) best = { label: l.label, s }; });
+    return best?.label || null;
+  } catch { return null; }
+}
+
 // msg: OpenWA message.received data. embed: Epsilon's embed(), or null when it isn't installed.
-async function classify(msg, embed) {
+// learned: [{ label, text }] corrections from "Re-file as…".
+async function classify(msg, embed, learned = []) {
   const type = msg.type || 'text';
   const text = (msg.body || '').trim();
 
@@ -72,11 +101,13 @@ async function classify(msg, embed) {
   if (RE.otp.test(text)) return { kind: 'noise', reason: 'otp' };
 
   const fallback = RE.question.test(text) ? 'important' : 'noise'; // no model: keep questions, drop the rest
-  let label = ruleLabel(text);
-  if (!label && embed) label = await knnLabel(text, embed).catch(() => fallback);
+  const taught = await learnedLabel(text, embed, learned);
+  if (taught === 'noise') return { kind: 'noise', reason: 'learned' };
+  let label = taught || ruleLabel(text);
+  if (!label && embed) label = await knnLabel(text, embed, learned).catch(() => fallback);
   if (!LABELS.includes(label)) label = fallback;
   if (label === 'noise') return { kind: 'noise', reason: embed ? 'epsilon' : 'rules' };
-  return { kind: label, title: title(text, label), when: label === 'meeting' ? parseWhen(text) : null };
+  return { kind: label, title: title(text, label), when: label === 'meeting' ? parseWhen(text) : null, ...(taught ? { learned: true } : {}) };
 }
 
 // --- tiny date parser for meeting requests --------------------------------------------------
@@ -128,4 +159,4 @@ function parseWhen(text, now = new Date()) {
   return localIso(d, true);
 }
 
-module.exports = { classify, parseWhen, isSmallTalk };
+module.exports = { classify, parseWhen, isSmallTalk, norm, title };

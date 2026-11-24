@@ -37,3 +37,13 @@ test('parseWhen understands common phrasings', () => {
   assert.match(parseWhen('today 3pm', now), /^2026-10-16T15:00:00/);
   assert.strictEqual(parseWhen('lets meet sometime', now), null);
 });
+
+test('corrections beat keyword rules for the same or near-identical message', async () => {
+  const learned = [{ label: 'noise', text: 'Order of the day: smile more!' }, { label: 'meeting', text: 'free for chai later?' }];
+  assert.strictEqual((await classify({ body: 'order of the day: smile more', type: 'text' }, null, learned)).kind, 'noise'); // exact after normalising
+  assert.strictEqual((await classify({ body: 'Free for chai later?', type: 'text' }, null, learned)).kind, 'meeting');
+  // Near-identical via embeddings: identical vectors score 1.0 ≥ threshold; orthogonal ones are ignored.
+  const embed = async (texts) => texts.map((t) => (/smile/.test(t) ? [1, 0, 0] : /chai/.test(t) ? [0, 1, 0] : [0, 0, 1]));
+  assert.strictEqual((await classify({ body: 'order of today - smile lots', type: 'text' }, embed, learned)).kind, 'noise');
+  assert.strictEqual((await classify({ body: 'please send 20 boxes', type: 'text' }, embed, learned)).kind, 'order');
+});

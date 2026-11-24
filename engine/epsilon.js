@@ -9,6 +9,7 @@ const { spawn, execFileSync } = require('child_process');
 const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
 const { paths, PORTS } = require('./config');
+const { createLlm } = require('./llm');
 
 const LLAMA_BUILD = 'b11685';
 // llama.cpp release asset per platform. Mac archives wrap everything in one folder (strip it).
@@ -122,4 +123,43 @@ function status() {
   return { ...state, phase: installed() && state.phase !== 'installing' ? 'ready' : state.phase, model: MODEL.name, loaded: !!proc };
 }
 
-module.exports = { install, embed, status, installed, stop };
+
+
+// --- smart reading: a small chat model for details and follow-ups (optional, ~1 GB) -----------
+// Picked by scripts/eval.js on engine/eval/set.js; see README "Sorting".
+const SMART = {
+  name: '__SMART_NAME__',
+  file: '__SMART_FILE__',
+  url: '__SMART_URL__',
+  mb: 0,
+};
+const SMART_PATH = path.join(paths.epsilon, 'models', SMART.file);
+const smartState = { phase: 'idle', progress: 0, error: null };
+const smartInstalled = () => fs.existsSync(BIN) && fs.existsSync(SMART_PATH);
+let smartLlm = null;
+
+async function installSmart(onChange = () => {}) {
+  if (smartState.phase === 'installing') return;
+  const set = (patch) => { Object.assign(smartState, patch); onChange(smartStatus()); };
+  try {
+    if (!fs.existsSync(BIN)) await install(); // llama-server comes with Epsilon
+    set({ phase: 'installing', progress: 0, error: null });
+    fs.mkdirSync(path.dirname(SMART_PATH), { recursive: true });
+    await download(SMART.url, SMART_PATH, (p) => set({ progress: p }));
+    set({ phase: 'ready', progress: 1 });
+  } catch (e) { set({ phase: 'error', error: e.message }); }
+}
+
+function smartChat(messages, schema) {
+  if (!smartInstalled()) throw new Error('Smart reading is not installed');
+  smartLlm ||= createLlm({ bin: BIN, model: SMART_PATH, port: PORTS.smart, idleMs: IDLE_TIMEOUT_MS });
+  return smartLlm.chat(messages, schema);
+}
+
+function smartStatus() {
+  return { ...smartState, phase: smartInstalled() && smartState.phase !== 'installing' ? 'ready' : smartState.phase, model: SMART.name, mb: SMART.mb, loaded: !!smartLlm?.loaded() };
+}
+
+function stopAll() { stop(); smartLlm?.stop(); }
+
+module.exports = { install, embed, status, installed, stop: stopAll, installSmart, smartChat, smartStatus, smartInstalled };
