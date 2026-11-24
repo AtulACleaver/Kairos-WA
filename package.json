@@ -1,7 +1,7 @@
 {
   "name": "kairos",
   "productName": "Kairos",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Kairos — quietly turns your WhatsApp DMs into a tidy Notion workspace.",
   "main": "app/main.js",
   "private": true,
@@ -68,6 +68,6 @@
     "electron-builder": "^26.15.3"
   },
   "kairos": {
-    "releases": ""
+    "releases": "LovekeshAnand/Kairos-WA"
   }
 }
