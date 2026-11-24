@@ -70,7 +70,11 @@ function numbersIn(text) {
   return out;
 }
 
-const clean = (s, max) => (typeof s === 'string' ? s.trim().replace(/\s+/g, ' ').slice(0, max) : null) || null;
+// Small models write placeholders as text ("null", "none", "N/A"): those mean empty.
+const clean = (s, max) => {
+  const v = typeof s === 'string' ? s.trim().replace(/\s+/g, ' ').slice(0, max) : '';
+  return v && !/^(null|none|n\/?a|nil|-|unknown|undefined)$/i.test(v) ? v : null;
+};
 
 function validate(raw, text, context) {
   const nums = numbersIn(text);

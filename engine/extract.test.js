@@ -26,3 +26,10 @@ test('validation drops anything the text does not back up', () => {
 test('items read back as text', () => {
   assert.equal(itemsText([{ name: 'blue', qty: 20, unit: 'carton' }, { name: 'pens', qty: null, unit: null }]), '20 carton blue; pens');
 });
+
+test('placeholder words count as empty', () => {
+  const v = validate({ kind: 'important', items: [{ name: 'payment', qty: null, unit: 'null' }], amount: 45000, when: 'N/A', link: null, change: null }, 'payment of 45,000 sent', []);
+  assert.deepEqual(v.items, [{ name: 'payment', qty: null, unit: null }]);
+  assert.equal(v.when, null);
+  assert.equal(v.amount, 45000);
+});

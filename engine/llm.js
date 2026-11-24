@@ -15,7 +15,7 @@ function createLlm({ bin, model, port, idleMs = 300_000 }) {
     if (starting) return starting;
     starting = (async () => {
       const threads = Math.max(2, Math.min(4, os.cpus().length >> 1)); // a few cores, briefly
-      proc = spawn(bin, ['-m', model, '-c', '4096', '-np', '1', '-t', String(threads), '--jinja',
+      proc = spawn(bin, ['-m', path.resolve(model), '-c', '4096', '-np', '1', '-t', String(threads), '--jinja',
         '--host', '127.0.0.1', '--port', String(port), '--log-disable'], { cwd: path.dirname(bin), stdio: 'ignore', windowsHide: true });
       proc.on('exit', () => { proc = null; });
       const until = Date.now() + 120_000;

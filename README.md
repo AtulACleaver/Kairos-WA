@@ -63,16 +63,31 @@ engine/  (detached Node process)             ← keeps running when the window i
 
 Contacts you tag as **Employee** in *Chats* are filed in **Employees** instead of **Contacts**.
 
-## Sorting (Epsilon)
+## Sorting and reading messages
 
-1. Free rules drop obvious noise (stickers, "ok", emoji, OTPs) and catch clear keywords.
-2. Everything else goes to the Epsilon runtime: a 132 MB multilingual embedding model that matches
-   the message against the examples in [`engine/examples.js`](engine/examples.js) (nearest neighbours).
-   ~10 ms per message on CPU; unloads after 5 idle minutes (Epsilon's `idle_timeout`).
-3. To teach Kairos a new pattern, add an example sentence to `engine/examples.js`.
+1. **Free rules** drop obvious noise (stickers, "ok", emoji, OTPs) and catch clear keywords.
+2. **Your corrections** win next: every *Re-file as…* in Activity is remembered (`learned.json`), and the
+   same or a near-identical message is sorted your way from then on.
+3. **Epsilon** (132 MB embedding model) matches the rest against [`engine/examples.js`](engine/examples.js). ~10 ms.
+4. **Smart reading** (optional, Settings, Qwen3-1.7B, 1.1 GB, ~2–3 s per kept message on CPU) double-checks the
+   type and reads the details: order items and quantities, amounts, the "when" phrase, and whether a message
+   follows up an earlier order or meeting ("30 kar do", "cancel that order", "6 nahi 7 baje"). Follow-ups update
+   the earlier Notion order/meeting instead of adding a new one. Every field is checked against the message text
+   (numbers must appear in it, "when" must be copied from it), and the model may **never drop** a message the
+   rules or Epsilon kept — the only way it lost real meeting requests in testing.
 
-A 0.5B chat model was tried first and labelled 6/16 test messages correctly; the embedding model
-gets 29/30 on a mixed English/Hinglish set.
+Measured on [`engine/eval/set.js`](engine/eval/set.js) (74 fresh English/Hinglish messages) with `node scripts/eval.js <model.gguf>`:
+
+| | Sort | Items | Amount | When | Follow-up links |
+| --- | --- | --- | --- | --- | --- |
+| Rules only | 60% | | | | |
+| Rules + Epsilon | 74% | | | | |
+| + Qwen3-1.7B (shipped, no-drop rule) | 86% | 90% | 40% | 100% | 75% |
+| + Qwen2.5-1.5B | 88% | 90% | 80% | 88% | 67% (links new orders to old ones) |
+| + Gemma-3-1B | 76% | 70% | 0% | 100% | 50% |
+
+Qwen3 was picked because its linking mistakes are misses (a new item is filed, as before), never false links that
+would change the wrong order. Add real messages to the set before trying another model.
 
 ## Staying off WhatsApp's radar
 

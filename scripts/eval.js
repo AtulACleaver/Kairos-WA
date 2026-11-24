@@ -31,7 +31,7 @@ function itemsMatch(want, got) {
 }
 const whenMatch = (want, got) => !want || (!!got && words(want).filter((w) => words(got).includes(w)).length >= Math.ceil(words(want).length / 2));
 
-async function models(files) {
+async function models(files, embed) {
   const bin = path.join(process.env.APPDATA || '', 'Kairos', 'epsilon', 'bin', process.platform === 'win32' ? 'llama-server.exe' : 'llama-server');
   for (const [i, file] of files.entries()) {
     const llm = createLlm({ bin, model: file, port: 2800 + i });
@@ -41,10 +41,16 @@ async function models(files) {
     const s = { sort: [0, 0], items: [0, 0], amount: [0, 0], when: [0, 0], link: [0, 0], ms: [] };
     const misses = [];
     const run = async (text, context) => { const t = Date.now(); try { return await extract(text, context, llm.chat); } finally { s.ms.push(Date.now() - t); } };
+    s.combined = [0, 0];
     for (const c of set.sort) {
       const got = await run(c.text, []).catch(() => ({}));
       s.sort[1]++;
       if (got.kind === c.kind) s.sort[0]++; else misses.push(`  sort ${c.kind} → ${got.kind}: ${c.text}`);
+      // Engine policy (engine/index.js applyDetails): the model's kind wins, except it can't drop a message the rules/Epsilon kept.
+      const base = (await classify({ body: c.text, type: 'text' }, embed)).kind;
+      const final = got.kind === 'noise' && base !== 'noise' ? base : got.kind || base;
+      s.combined[1]++;
+      if (final === c.kind) s.combined[0]++; else misses.push(`  combined ${c.kind} → ${final}: ${c.text}`);
     }
     for (const c of set.extract) {
       const got = await run(c.text, []).catch((e) => ({ items: [], error: e.message }));
@@ -61,7 +67,7 @@ async function models(files) {
     llm.stop();
     const avg = Math.round(s.ms.reduce((a, b) => a + b, 0) / s.ms.length);
     console.log(`\n${path.basename(file)} — load ${loadS}s, ${avg} ms/message`);
-    for (const k of ['sort', 'items', 'amount', 'when', 'link']) console.log(`  ${k.padEnd(7)} ${pct(...s[k])}`);
+    for (const k of ['sort', 'combined', 'items', 'amount', 'when', 'link']) console.log(`  ${k.padEnd(7)} ${pct(...s[k])}`);
     if (misses.length) console.log(misses.join('\n'));
   }
 }
@@ -69,7 +75,9 @@ async function models(files) {
 (async () => {
   await sorting('rules only', null);
   const epsilon = require('../engine/epsilon');
-  if (epsilon.installed()) { await sorting('rules + Epsilon', epsilon.embed); epsilon.stop(); }
-  if (process.argv.length > 2) await models(process.argv.slice(2));
+  const embed = epsilon.installed() ? epsilon.embed : null;
+  if (embed) await sorting('rules + Epsilon', embed);
+  if (process.argv.length > 2) await models(process.argv.slice(2), embed);
+  epsilon.stop();
   process.exit(0);
 })();

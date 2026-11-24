@@ -128,10 +128,10 @@ function status() {
 // --- smart reading: a small chat model for details and follow-ups (optional, ~1 GB) -----------
 // Picked by scripts/eval.js on engine/eval/set.js; see README "Sorting".
 const SMART = {
-  name: '__SMART_NAME__',
-  file: '__SMART_FILE__',
-  url: '__SMART_URL__',
-  mb: 0,
+  name: 'Qwen3-1.7B (Q4_K_M)', // Apache-2.0. Eval: sort 86% with the no-drop rule, items 90%, when 100%, links 75%
+  file: 'Qwen3-1.7B-Q4_K_M.gguf',
+  url: 'https://huggingface.co/unsloth/Qwen3-1.7B-GGUF/resolve/main/Qwen3-1.7B-Q4_K_M.gguf',
+  mb: 1107,
 };
 const SMART_PATH = path.join(paths.epsilon, 'models', SMART.file);
 const smartState = { phase: 'idle', progress: 0, error: null };

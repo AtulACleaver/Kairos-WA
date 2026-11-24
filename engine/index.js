@@ -443,14 +443,12 @@ async function handleMessage(chatId, who, m) {
   config.save();
   broadcast('stats', cfg.stats);
 
-  const entry = addActivity({ kind: ev.kind, chatId, name: who.name || who.number, title: ev.title, when: ev.when || null, text: ev.text.slice(0, 2000), msgAt: m.timestamp || nowS(), pending: true, items: ev.itemsText || null, amount: ev.amount || null, change: ev.change || null, changes: ev.target?.title || null });
+  const entry = addActivity({ kind: ev.kind, chatId, name: who.name || who.number, title: ev.title, when: ev.when || null, text: ev.text.slice(0, 2000), msgAt: m.timestamp || nowS(), pending: true, items: ev.itemsText || null, amount: ev.amount || null, due: ev.kind === 'order' ? ev.due || null : null, change: ev.change || null, changes: ev.target?.title || null });
   await attempt({ id: entry.id, chatId, who: { ...who }, ev, msg: slim(m), attempts: 0, nextAt: 0 });
 }
 
 // Free decisions the model never second-guesses: media types, small talk, OTPs, user corrections.
 const SURE = new Set(['sticker', 'reaction', 'revoked', 'call', 'audio', 'voice', 'ptt', 'location', 'contact', 'poll', 'unknown', 'masked', 'uncaptioned media', 'small talk', 'otp', 'learned']);
-// Set from scripts/eval.js results: whether the chat model's kind replaces the rules/Epsilon kind.
-const SMART_DECIDES_KIND = true;
 
 // The last few things filed for this chat (oldest first), so follow-ups can point at them.
 function recentItems(chatId) {
@@ -461,12 +459,14 @@ function recentItems(chatId) {
 }
 
 function applyDetails(ev, d, context, m) {
-  if (SMART_DECIDES_KIND && d.kind && ev.kind !== 'document' && !ev.learned) {
+  // The model's kind wins, except it may never drop a message the rules/Epsilon kept: in the eval
+  // (scripts/eval.js) that is the only way it lost real meeting requests.
+  if (d.kind && ev.kind !== 'document' && !ev.learned && !(d.kind === 'noise' && ev.kind !== 'noise')) {
     ev.kind = d.kind;
     if (d.kind !== 'noise') ev.title ||= titleOf(m.body, d.kind);
   }
   if (ev.kind === 'noise') return;
-  if (d.items.length) ev.itemsText = itemsText(d.items);
+  if (ev.kind === 'order' && d.items.length) ev.itemsText = itemsText(d.items);
   if (d.amount) ev.amount = d.amount;
   const when = d.when && parseWhen(d.when, new Date((m.timestamp || nowS()) * 1000));
   if (when) { if (ev.kind === 'meeting') ev.when = when; ev.due = when.slice(0, 10); }

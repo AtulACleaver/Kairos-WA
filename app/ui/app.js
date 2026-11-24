@@ -384,7 +384,7 @@ function evRow(a) {
   return `<div class="ev ${esc(a.kind)}"><div class="ico">${icon(a.kind in I ? a.kind : 'important', 18)}</div><div class="body">
     <b>${esc(KIND[a.kind] || a.kind)}</b> <span class="muted">from ${esc(a.name)}</span>
     <p>${esc(a.title)}${when}</p>
-    ${a.items || a.amount || a.change ? `<div class="details">${a.change ? `<span class="pill">${esc({ add: 'Added to', replace: 'Changed', cancel: 'Cancelled' }[a.change] || a.change)}${a.changes ? `: ${esc(a.changes)}` : ''}</span>` : ''}${a.items ? `<span>${icon('order', 13)} ${esc(a.items)}</span>` : ''}${a.amount ? `<span>₹${Number(a.amount).toLocaleString('en-IN')}</span>` : ''}</div>` : ''}
+    ${a.items || a.amount || a.change || a.due ? `<div class="details">${a.change ? `<span class="pill">${esc({ add: 'Added to', replace: 'Changed', cancel: 'Cancelled' }[a.change] || a.change)}${a.changes ? `: ${esc(a.changes)}` : ''}</span>` : ''}${a.items ? `<span>${icon('order', 13)} ${esc(a.items)}</span>` : ''}${a.amount ? `<span>₹${Number(a.amount).toLocaleString('en-IN')}</span>` : ''}${a.due ? `<span>${icon('meeting', 13)} due ${esc(new Date(a.due + 'T00:00').toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' }))}</span>` : ''}</div>` : ''}
     <div class="meta"><time>${ago(a.at)}</time>
       ${a.notionUrl ? `<button class="link" data-ext="${esc(a.notionUrl)}">${icon('external', 12)} Notion</button>` : ''}
       ${a.localPath ? `<button class="link" data-reveal="${esc(a.localPath)}">${icon('folder', 12)} Show file</button>` : ''}
