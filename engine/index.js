@@ -10,7 +10,7 @@ const openwa = require('./openwa');
 const epsilon = require('./epsilon');
 const notion = require('./notion');
 const { classify, parseWhen, norm, title: titleOf } = require('./classify');
-const { extract, itemsText } = require('./extract');
+const { itemsFrom, amountFrom, whenPhrase, followUp, itemsText, namedOrder } = require('./details');
 const { mergeContacts, digits } = require('./contacts');
 const { windowFor, closeWindow, catchUpSince, slim, newerVersion } = require('./sync');
 
@@ -108,7 +108,6 @@ function snapshot() {
     waEngine: cfg.waEngine,
     notion: n ? { workspace: n.workspace, ready: !!n.dbs, parent: n.parent?.title, homeUrl: n.homeUrl, dbs: n.dbs && Object.fromEntries(Object.entries(n.dbs).map(([k, v]) => [k, v.url])) } : null,
     epsilon: { ...epsilon.status(), enabled: cfg.epsilon.enabled },
-    smart: { ...epsilon.smartStatus(), enabled: cfg.smart.enabled },
     paused: cfg.paused,
     pauses: pauseSummary(),
     stats: cfg.stats,
@@ -428,12 +427,8 @@ async function handleMessage(chatId, who, m) {
   if (mode === 'everything' && ev.kind === 'noise' && ['epsilon', 'rules'].includes(ev.reason)) Object.assign(ev, { kind: 'important', title: (m.body || '').trim().split('\n')[0].slice(0, 90) });
   if (mode === 'docs' && ev.kind !== 'document') ev.kind = 'noise';
 
-  // Smart reading (optional small chat model): double-checks the kind, pulls out details, and
-  // spots follow-ups to earlier items. Messages the free rules are sure about never reach it.
-  const context = recentItems(chatId);
-  if (cfg.smart.enabled && epsilon.smartInstalled() && (m.body || '').trim() && !SURE.has(ev.reason) && mode !== 'docs') {
-    try { applyDetails(ev, await extract(m.body, context, epsilon.smartChat), context, m); } catch (e) { log('smart', e.message); }
-  }
+  // Details (items, amounts, when) and follow-ups to earlier items, read by plain code.
+  if (mode !== 'docs' && !SURE.has(ev.reason)) applyDetails(ev, m, recentItems(chatId));
   if (ev.kind === 'noise') { cfg.stats.noise++; config.save(); broadcast('stats', cfg.stats); return; }
 
   ev.text = m.body || '';
@@ -447,7 +442,7 @@ async function handleMessage(chatId, who, m) {
   await attempt({ id: entry.id, chatId, who: { ...who }, ev, msg: slim(m), attempts: 0, nextAt: 0 });
 }
 
-// Free decisions the model never second-guesses: media types, small talk, OTPs, user corrections.
+// Settled for good: media types, small talk, OTPs, the user's own corrections.
 const SURE = new Set(['sticker', 'reaction', 'revoked', 'call', 'audio', 'voice', 'ptt', 'location', 'contact', 'poll', 'unknown', 'masked', 'uncaptioned media', 'small talk', 'otp', 'learned']);
 
 // The last few things filed for this chat (oldest first), so follow-ups can point at them.
@@ -458,24 +453,29 @@ function recentItems(chatId) {
     .map((a) => ({ id: a.id, kind: a.kind, title: a.title, orderPage: a.orderPage || null }));
 }
 
-function applyDetails(ev, d, context, m) {
-  // The model's kind wins, except it may never drop a message the rules/Epsilon kept: in the eval
-  // (scripts/eval.js) that is the only way it lost real meeting requests.
-  if (d.kind && ev.kind !== 'document' && !ev.learned && !(d.kind === 'noise' && ev.kind !== 'noise')) {
-    ev.kind = d.kind;
-    if (d.kind !== 'noise') ev.title ||= titleOf(m.body, d.kind);
+function applyDetails(ev, m, context) {
+  const text = m.body || '';
+  const at = new Date((m.timestamp || nowS()) * 1000);
+  // A document whose caption names an earlier order also gets a pointer on that order's page.
+  if (ev.kind === 'document') {
+    const i = namedOrder(text, context);
+    if (i !== null && context[i].orderPage) ev.attachTo = { orderPage: context[i].orderPage };
+    return;
   }
+  // A follow-up ("30 kar do", "6 nahi 7 baje", "cancel that order") is filed with the item it
+  // changes, even when the sorter alone would call it noise. Your corrections still win.
+  const f = followUp(text, context);
+  const t = f.link !== null ? context[f.link] : null;
+  if (t && !ev.learned) { ev.kind = t.kind; ev.title ||= titleOf(text, t.kind); }
   if (ev.kind === 'noise') return;
-  if (ev.kind === 'order' && d.items.length) ev.itemsText = itemsText(d.items);
-  if (d.amount) ev.amount = d.amount;
-  const when = d.when && parseWhen(d.when, new Date((m.timestamp || nowS()) * 1000));
+  if (ev.kind === 'order') { const items = itemsFrom(text); if (items.length) ev.itemsText = itemsText(items); }
+  if (ev.kind === 'order' || ev.kind === 'important') { const a = amountFrom(text); if (a) ev.amount = a; }
+  const phrase = whenPhrase(text);
+  const when = phrase && parseWhen(phrase, at);
   if (when) { if (ev.kind === 'meeting') ev.when = when; ev.due = when.slice(0, 10); }
-  if (ev.kind === 'meeting' && !ev.when) ev.when = parseWhen(m.body || '', new Date((m.timestamp || nowS()) * 1000));
-  const t = d.link !== null ? context[d.link] : null;
   if (!t) return;
-  if (ev.kind === 'order' && t.kind === 'order' && t.orderPage) Object.assign(ev, { change: d.change, method: 'orderChange', target: { orderPage: t.orderPage, title: t.title } });
-  else if (ev.kind === 'meeting' && t.kind === 'meeting') Object.assign(ev, { change: d.change, method: 'meetingChange', target: { title: t.title } });
-  else if (ev.kind === 'document' && t.kind === 'order' && t.orderPage) ev.attachTo = { orderPage: t.orderPage };
+  if (ev.kind === 'order' && t.orderPage) Object.assign(ev, { change: f.change, method: 'orderChange', target: { orderPage: t.orderPage, title: t.title } });
+  else if (ev.kind === 'meeting') Object.assign(ev, { change: f.change, method: 'meetingChange', target: { title: t.title } });
 }
 
 // Moves an already-filed item to another kind (or drops it as noise), undoing its Notion blocks.
@@ -796,8 +796,6 @@ const routes = {
     return (await notion.connect(cfg.notion.token)).pages;
   },
   'POST /api/epsilon/install': () => { epsilon.install((s) => broadcast('epsilon', { ...s, enabled: cfg.epsilon.enabled })); return epsilon.status(); },
-  'POST /api/smart/install': () => { epsilon.installSmart((s) => broadcast('smart', { ...s, enabled: cfg.smart.enabled })); return epsilon.smartStatus(); },
-  'POST /api/smart/enabled': ({ enabled }) => { cfg.smart.enabled = !!enabled; config.save(); return { enabled: cfg.smart.enabled }; },
   'POST /api/epsilon/enabled': ({ enabled }) => { cfg.epsilon.enabled = !!enabled; config.save(); return { enabled: cfg.epsilon.enabled }; },
   'POST /api/learned/forget': () => { learned.data = []; learned.save(); return { learned: 0 }; },
   'POST /api/digest': ({ on }) => { cfg.digest = !!on; config.save(); return { digest: cfg.digest }; },

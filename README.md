@@ -68,26 +68,24 @@ Contacts you tag as **Employee** in *Chats* are filed in **Employees** instead o
 1. **Free rules** drop obvious noise (stickers, "ok", emoji, OTPs) and catch clear keywords.
 2. **Your corrections** win next: every *Re-file as…* in Activity is remembered (`learned.json`), and the
    same or a near-identical message is sorted your way from then on.
-3. **Epsilon** (132 MB embedding model) matches the rest against [`engine/examples.js`](engine/examples.js). ~10 ms.
-4. **Smart reading** (optional, Settings, Qwen3-1.7B, 1.1 GB, ~2–3 s per kept message on CPU) double-checks the
-   type and reads the details: order items and quantities, amounts, the "when" phrase, and whether a message
-   follows up an earlier order or meeting ("30 kar do", "cancel that order", "6 nahi 7 baje"). Follow-ups update
-   the earlier Notion order/meeting instead of adding a new one. Every field is checked against the message text
-   (numbers must appear in it, "when" must be copied from it), and the model may **never drop** a message the
-   rules or Epsilon kept — the only way it lost real meeting requests in testing.
+3. **Epsilon** (132 MB embedding model, ~10 ms) matches the rest against [`engine/examples.js`](engine/examples.js).
+4. **Details, in plain code** ([`engine/details.js`](engine/details.js)): order items and quantities, the money
+   amount (the last money figure: "it should be 7,200"), and the words that say when. A **follow-up** —
+   "30 kar do", "cancel that order", "6 nahi 7 baje" — updates the earlier Notion order or meeting instead of
+   adding a new one, but only when it both uses change words and names that item; anything less is filed as new.
 
-Measured on [`engine/eval/set.js`](engine/eval/set.js) (74 fresh English/Hinglish messages) with `node scripts/eval.js <model.gguf>`:
+Measured with `node scripts/eval.js` on [`engine/eval/set.js`](engine/eval/set.js):
 
-| | Sort | Items | Amount | When | Follow-up links |
-| --- | --- | --- | --- | --- | --- |
-| Rules only | 60% | | | | |
-| Rules + Epsilon | 74% | | | | |
-| + Qwen3-1.7B (shipped, no-drop rule) | 86% | 90% | 40% | 100% | 75% |
-| + Qwen2.5-1.5B | 88% | 90% | 80% | 88% | 67% (links new orders to old ones) |
-| + Gemma-3-1B | 76% | 70% | 0% | 100% | 50% |
+| | eval set | held out (written after the rules) |
+| --- | --- | --- |
+| Sorting, rules + Epsilon | 74% (42 msgs) | |
+| Items / amounts / when | 100% / 100% / 88% | 100% / 100% / 100% |
+| Follow-up links | 12/12, none to the wrong item | 8/8, none to the wrong item |
 
-Qwen3 was picked because its linking mistakes are misses (a new item is filed, as before), never false links that
-would change the wrong order. Add real messages to the set before trying another model.
+Small models were tried for sorting and reading (Nov 2026): Qwen3-1.7B sorted 86% but is 1.1 GB and ~2.5 s a
+message; Laya (a 449 MB decision model via llama.cpp `/v1/systemone`) sorted no better than Epsilon zero-shot on
+Hinglish and linked "Happy new year!" as an order cancellation. Neither earned its size over Epsilon + rules.
+When adding rules, add a fresh held-out batch rather than tuning against the existing one.
 
 ## Staying off WhatsApp's radar
 

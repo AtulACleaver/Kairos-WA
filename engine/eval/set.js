@@ -93,4 +93,33 @@ const link = [
   { context: [{ kind: 'order', title: '10 blue pens' }], text: 'Happy new year!', link: null, change: null },
 ];
 
-module.exports = { sort, extract, link };
+// Held out: written AFTER the rules in details.js, to check they generalise. Don't tune against these;
+// when you change the rules, add a fresh batch here instead.
+const heldoutExtract = [
+  { text: 'bhaiya 10 peti aam bhej dena kal tak', items: [{ name: 'aam', qty: 10, unit: 'peti' }], when: 'kal' },
+  { text: 'need 2 tons of steel rods by next friday', items: [{ name: 'steel', qty: 2, unit: 'ton' }], when: 'friday' },
+  { text: '30 pcs LED bulb 9W chahiye', items: [{ name: 'LED', qty: 30, unit: 'pc' }] },
+  { text: 'send 4 boxes tissue and 2 boxes napkins', items: [{ name: 'tissue', qty: 4, unit: 'box' }, { name: 'napkins', qty: 2, unit: 'box' }] },
+  { text: 'order 25 notebooks and 25 pens for school', items: [{ name: 'notebooks', qty: 25 }, { name: 'pens', qty: 25 }] },
+  { text: 'received 18,500 in account, thanks', amount: 18500 },
+  { text: 'bill 2.5k ka hai, discount do', amount: 2500 },
+  { text: 'quote was 1200/kg, final 1100/kg kar do', amount: 1100 },
+  { text: '3 lakh advance de diya hai', amount: 300000 },
+  { text: 'parso shaam 5 baje call karte hai', when: 'parso shaam 5 baje' },
+  { text: 'meet on 12th at 3pm?', when: 'at 3pm' },
+  { text: 'can you come by this saturday evening', when: 'saturday evening' },
+  { text: 'aaj raat 9 baje baat karte', when: 'aaj raat 9 baje' },
+];
+
+const heldoutLink = [
+  { context: [{ kind: 'order', title: '10 peti aam' }], text: 'aam 15 peti kar do', link: 0, change: 'replace' },
+  { context: [{ kind: 'order', title: '4 boxes tissue' }], text: 'tissue wala cancel kar do', link: 0, change: 'cancel' },
+  { context: [{ kind: 'order', title: '25 notebooks' }], text: '10 aur notebooks bhej dena', link: 0, change: 'add' },
+  { context: [{ kind: 'meeting', title: 'call parso 5 baje' }], text: '5 nahi 6 baje', link: 0, change: 'replace' },
+  { context: [{ kind: 'order', title: '30 pcs LED bulb' }], text: 'thanks bhai, received the LED bulbs', link: null, change: null },
+  { context: [{ kind: 'order', title: '2 tons steel' }], text: 'Can you also quote for cement?', link: null, change: null },
+  { context: [{ kind: 'order', title: '2 tons steel' }, { kind: 'meeting', title: 'site visit saturday' }], text: 'saturday visit cancel, monday karte hai', link: 1, change: 'cancel' },
+  { context: [{ kind: 'order', title: '25 pens' }], text: 'good night', link: null, change: null },
+];
+
+module.exports = { sort, extract, link, heldoutExtract, heldoutLink };

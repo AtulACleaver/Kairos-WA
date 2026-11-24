@@ -25,7 +25,7 @@ const paths = {
   config: path.join(DATA, 'config.json'),
 };
 
-const PORTS = { engine: 2790, openwa: 2785, epsilon: 2791, smart: 2792 };
+const PORTS = { engine: 2790, openwa: 2785, epsilon: 2791 };
 let VERSION = '0.0.0';
 try { VERSION = require(path.join(ROOT, 'package.json')).version; } catch {}
 let PKG = {};
@@ -42,7 +42,6 @@ const DEFAULTS = {
   people: {}, // chatId -> { pageId, db }
   notion: null, // { token, parentId, workspace, dbs: { contacts: { db, ds, url }, ... } }
   epsilon: { enabled: true },
-  smart: { enabled: true }, // small chat model (installed on request from Settings)
   stats: { logged: 0, noise: 0, documents: 0, meetings: 0, orders: 0 },
   waEngine: 'whatsapp-web.js', // or 'baileys' (no headless Chrome)
   lastSeen: {}, // chatId -> unix seconds of the newest message Kairos has seen there

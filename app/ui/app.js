@@ -330,14 +330,6 @@ const VIEWS = {
           ${e.phase === 'ready' ? `<label class="switch"><input type="checkbox" data-toggle="epsilon" ${e.enabled ? 'checked' : ''} /><span></span></label>` : `<button class="btn small" data-act="epsilon" ${e.phase === 'installing' ? 'disabled' : ''}>Install</button>`}</div>
       </div>
       <div class="card mt">
-        <h2>Smart reading · small chat model</h2>
-        <p class="sub">A small on-device model (${esc(s.smart.model)}) reads each message that matters: it double-checks the type, fills in order items, quantities, amounts and dates, and notices follow-ups like “make it 30 instead” or “cancel that order”, updating the earlier item instead of adding a new one. Offline; loads only when a message arrives. Every detail is checked against the message text, so it can't make things up.</p>
-        ${s.smart.phase === 'installing' ? `<div class="progress"><i style="width:${Math.round(s.smart.progress * 100)}%"></i></div><p class="hint">Downloading… ${Math.round(s.smart.progress * 100)}%</p>` : ''}
-        ${s.smart.phase === 'error' ? `<p class="err mt">${esc(s.smart.error)}</p>` : ''}
-        <div class="set"><div class="t"><b>${s.smart.phase === 'ready' ? 'Installed' : 'Not installed'}</b><small>${s.smart.phase === 'ready' ? (s.smart.loaded ? 'Loaded right now' : 'Sleeping until the next message') : `About ${s.smart.mb ? (s.smart.mb / 1000).toFixed(1) + ' GB' : '1 GB'} download. Without it Kairos uses rules and Epsilon only.`}</small></div>
-          ${s.smart.phase === 'ready' ? `<label class="switch"><input type="checkbox" data-toggle="smart" ${s.smart.enabled ? 'checked' : ''} /><span></span></label>` : `<button class="btn small" data-act="smart" ${s.smart.phase === 'installing' ? 'disabled' : ''}>Install</button>`}</div>
-      </div>
-      <div class="card mt">
         <h2>WhatsApp engine</h2>
         <p class="sub">How Kairos connects. Each engine keeps its own login, so switching needs one QR scan (switching back usually doesn't).</p>
         ${[['whatsapp-web.js', 'Standard', 'Runs WhatsApp Web in a hidden browser. Can check chats for messages missed while Kairos was off (up to 7 days back).'],
@@ -485,7 +477,6 @@ document.addEventListener('click', async (e) => {
     case 'notion-pages': return busy('npages', async () => { S.pages = await api('GET', '/api/notion/pages'); });
     case 'notion-off': return busy('noff', async () => { await api('POST', '/api/notion/disconnect'); S.snap.notion = null; S.pages = null; });
     case 'epsilon': return busy('eps', () => api('POST', '/api/epsilon/install'));
-    case 'smart': return busy('smart', () => api('POST', '/api/smart/install'));
     case 'docs': return K.open(S.snap.docsDir);
     case 'stop': return busy('stop', async () => { await api('POST', '/api/shutdown'); toast('Kairos stopped. Open the Kairos app to start it again.'); });
     case 'resume': return busy('resume', async () => { const r = await api('POST', '/api/pause', { paused: false }); Object.assign(S.snap, r); });
@@ -542,7 +533,6 @@ document.addEventListener('change', async (e) => {
     if (t.dataset.toggle === 'digest') S.snap.digest = (await api('POST', '/api/digest', { on: t.checked })).digest;
 
     if (t.dataset.toggle === 'pause') { S.snap.paused = (await api('POST', '/api/pause', { paused: t.checked })).paused; render(); }
-    if (t.dataset.toggle === 'smart') S.snap.smart.enabled = (await api('POST', '/api/smart/enabled', { enabled: t.checked })).enabled;
     if (t.dataset.toggle === 'epsilon') S.snap.epsilon.enabled = (await api('POST', '/api/epsilon/enabled', { enabled: t.checked })).enabled;
     if (t.dataset.toggle === 'login') S.loginItem = await K.loginItem(t.checked);
   } catch (err) { toast(err.message, true); }
@@ -574,7 +564,6 @@ function stream() {
   on('contacts', (d) => { S.contactsLoading = d.loading; if (!d.loading) loadContacts(); else if (S.view === 'chats') renderList(); });
   on('person', (p) => toast(`Added to Notion ${p.db === 'employees' ? 'Employees' : 'Contacts'}`));
   on('stats', (st) => { S.snap.stats = st; if (S.view === 'home') soft(); });
-  on('smart', (x) => { S.snap.smart = x; if (S.view === 'settings') soft(); });
   on('epsilon', (e) => { S.snap.epsilon = e; if (S.view === 'settings' || S.view === 'home') render(); });
   on('activity', (a) => {
     S.snap.activity.unshift(a);

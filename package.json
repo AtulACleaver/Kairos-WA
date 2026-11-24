@@ -9,7 +9,7 @@
     "setup": "node scripts/setup.js",
     "start": "tauri dev",
     "engine": "vendor\\node\\node.exe engine/index.js",
-    "test": "node --test engine/classify.test.js engine/openwa.test.js engine/contacts.test.js engine/sync.test.js engine/config.test.js engine/extract.test.js",
+    "test": "node --test engine/classify.test.js engine/openwa.test.js engine/contacts.test.js engine/sync.test.js engine/config.test.js engine/details.test.js",
     "dist": "node scripts/pack-runtime.js && tauri build",
     "dist:mac": "node scripts/build-mac.js",
     "start:electron": "electron .",
