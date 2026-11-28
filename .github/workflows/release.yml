@@ -19,6 +19,9 @@ jobs:
         with: { node-version: 22 }
       - uses: dtolnay/rust-toolchain@stable
       - run: npm ci
+      # OpenWA's postinstall runs `patch`; the runner finds Strawberry Perl's 2.5.9 first, which
+      # crashes on its hunks. Git's GNU patch works.
+      - run: echo "C:\Program Files\Git\usr\bin" >> $env:GITHUB_PATH
       - run: npm run setup
       - run: npm test
       - run: npm run dist

@@ -19,7 +19,8 @@ if (!fs.existsSync(path.join(nodeDir, 'node.exe'))) {
   console.log(`Downloading Node ${NODE_VERSION}…`);
   const zip = path.join(os.tmpdir(), `node-${NODE_VERSION}.zip`);
   execFileSync('curl.exe', ['-sSL', '-o', zip, `https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-win-x64.zip`], { stdio: 'inherit' });
-  execFileSync('tar', ['-xf', zip, '-C', VENDOR]);
+  // Windows' bsdtar reads zips and drive-letter paths; GNU tar (Git's usr/bin) does neither.
+  execFileSync(path.join(process.env.SystemRoot, 'System32', 'tar.exe'), ['-xf', zip, '-C', VENDOR]);
   fs.renameSync(path.join(VENDOR, `node-${NODE_VERSION}-win-x64`), nodeDir);
 }
 
