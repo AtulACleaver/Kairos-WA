@@ -1,0 +1,8 @@
+name = "kairos-notion-oauth"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+# Set NOTION_REDIRECT_URI to the exact callback URL registered in Notion if the
+# workers.dev URL is not the one used for deployment.
+[vars]
+# NOTION_REDIRECT_URI = "https://kairos-notion-oauth.<account>.workers.dev/oauth/notion/callback"

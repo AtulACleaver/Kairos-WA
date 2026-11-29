@@ -1,6 +1,6 @@
 // Packs everything the engine needs into src-tauri/runtime.tar (one file instead of ~50k, so the
 // installer stays fast). The desktop shell unpacks it once per version on first launch.
-//   app/    engine + UI + @notionhq/client + package.json
+//   app/    engine + UI + @notionhq/client + pdfjs-dist + package.json
 //   vendor/ portable Node, OpenWA (dist + node_modules), headless Chrome
 const fs = require('fs');
 const path = require('path');
@@ -18,6 +18,7 @@ const copy = (from, to, filter) => fs.cpSync(path.join(ROOT, from), path.join(ST
 copy('engine', 'app/engine', (f) => !f.endsWith('.test.js'));
 copy('app/ui', 'app/app/ui');
 copy('node_modules/@notionhq/client', 'app/node_modules/@notionhq/client');
+copy('node_modules/pdfjs-dist', 'app/node_modules/pdfjs-dist');
 copy('package.json', 'app/package.json');
 fs.writeFileSync(path.join(STAGE, 'VERSION'), require(path.join(ROOT, 'package.json')).version);
 

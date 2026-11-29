@@ -146,8 +146,37 @@ fn start_engine(app: &AppHandle) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn start_engine(_app: &AppHandle) -> Result<(), String> {
-    // The LaunchAgent written by install.sh owns the engine.
+fn start_engine(app: &AppHandle) -> Result<(), String> {
+    if cfg!(debug_assertions) {
+        // In development, serve the UI and API from this checkout. The installed LaunchAgent
+        // points at the packaged runtime and would otherwise hide source changes from `tauri dev`.
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let vendor = repo.join("vendor");
+        let docs = app.path().document_dir().map_err(|e| e.to_string())?.join("Kairos");
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        Command::new("node")
+            .arg(repo.join("engine/index.js"))
+            .current_dir(&repo)
+            .env("KAIROS_VENDOR", &vendor)
+            .env("KAIROS_DOCS", &docs)
+            .env("KAIROS_SHELL", "tauri")
+            .env("KAIROS_DEV", "1")
+            .env("KAIROS_UI", json!({ "cmd": exe, "args": [] }).to_string())
+            .env_remove("ELECTRON_RUN_AS_NODE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not start the project engine with Node.js: {e}"))
+    } else {
+        start_installed_engine()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn start_installed_engine() -> Result<(), String> {
+    // The LaunchAgent written by install.sh owns production installs.
     let uid = Command::new("id").arg("-u").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let kick = Command::new("launchctl").args(["kickstart", &format!("gui/{uid}/app.kairos.engine")]).status();
     if !kick.map(|s| s.success()).unwrap_or(false) {
@@ -168,13 +197,17 @@ fn start_engine(_app: &AppHandle) -> Result<(), String> {
 // Makes sure the engine of *this* version answers on its port.
 fn ensure_engine(app: &AppHandle) -> Result<(), String> {
     let want = app.package_info().version.to_string();
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    stop_installed_engine_agent();
     let h = health();
     if let Some(h) = &h {
         if !is_kairos(&Some(h.clone())) {
             return Err("Another program is using port 2790, which Kairos needs. Close it and open Kairos again.".into());
         }
-        // On Mac the installer replaces the engine and restarts it; there any running engine is fine.
-        if h["version"] == want.as_str() || cfg!(target_os = "macos") {
+        // Production Mac installs are updated by the installer. Debug builds must replace even a
+        // same-version installed engine so the current checkout's source files are served.
+        if h["version"] == want.as_str() && !cfg!(all(target_os = "macos", debug_assertions))
+            || cfg!(all(target_os = "macos", not(debug_assertions))) {
             return Ok(());
         }
         // An older engine survived an update: stop it so the new code runs.
@@ -196,6 +229,17 @@ fn ensure_engine(app: &AppHandle) -> Result<(), String> {
         thread::sleep(Duration::from_millis(250));
     }
     Err(format!("The background service did not start. Logs are in <code>{}</code>", data_dir().join("logs").display()))
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn stop_installed_engine_agent() {
+    let uid = Command::new("id").arg("-u").output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    // The plist remains installed and can be bootstrapped again by the release app later.
+    let _ = Command::new("launchctl")
+        .args(["bootout", &format!("gui/{uid}/app.kairos.engine")])
+        .status();
 }
 
 // --- window --------------------------------------------------------------------------------------

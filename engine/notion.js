@@ -1,4 +1,4 @@
-// Notion side: creates the four Kairos databases under a page the user picks, then files
+// Notion side: creates the Kairos databases under a page the user picks, then files
 // events into them. Meetings, documents and notes land on the person's page as a timeline.
 const { Client } = require('@notionhq/client');
 
@@ -39,6 +39,21 @@ function schemas(contactsDs, productsDs) {
         Due: { date: {} },
       },
     },
+    invoices: {
+      title: 'Invoices', emoji: '🧾',
+      properties: {
+        Invoice: { title: {} },
+        'Invoice Number': { rich_text: {} },
+        Supplier: { rich_text: {} },
+        'Invoice Date': { date: {} },
+        Subtotal: { number: { format: 'number' } },
+        Tax: { number: { format: 'number' } },
+        Total: { number: { format: 'number' } },
+        Due: { date: {} },
+        Customer: { relation: { data_source_id: contactsDs, type: 'single_property', single_property: {} } },
+        Notes: { rich_text: {} },
+      },
+    },
   };
 }
 
@@ -58,6 +73,108 @@ async function connect(token) {
   return { workspace: me.bot?.workspace_name || 'Notion', pages };
 }
 
+const titleOf = (parts = []) => parts.map((part) => part.plain_text || part.text?.content || '').join('');
+
+// Returns data sources the authorized Notion connection can see. Search includes each source's
+// schema, so this stays one request per 100 results instead of retrieving every source separately.
+async function listDatabases(token) {
+  const n = client(token);
+  const out = [];
+  let cursor;
+  do {
+    const res = await n.search({ filter: { property: 'object', value: 'data_source' }, page_size: 100, start_cursor: cursor });
+    for (const hit of res.results) {
+      if (hit.in_trash || hit.archived) continue;
+      // Search returns the full data source schema. Avoid a retrieve call per result; that made
+      // the mapper take one network round trip for every database in a workspace.
+      const dataSourceId = hit.id;
+      const databaseId = hit.parent?.database_id || hit.parent?.databaseId || dataSourceId;
+      const props = Object.entries(hit.properties || {}).map(([name, p]) => ({
+        id: p.id, name, type: p.type,
+        options: p[p.type]?.options?.map((o) => o.name) || [],
+        relation: p.type === 'relation' ? { databaseId: p.relation?.database_id || null, dataSourceId: p.relation?.data_source_id || null } : null,
+      }));
+      out.push({
+        id: databaseId,
+        dataSourceId,
+        title: titleOf(hit.title) || 'Untitled',
+        url: `https://www.notion.so/${String(databaseId).replace(/-/g, '')}`,
+        parent: hit.database_parent || hit.parent || null,
+        properties: props,
+      });
+    }
+    cursor = res.has_more ? res.next_cursor : undefined;
+  } while (cursor);
+  return out;
+}
+
+const PROPERTY_SCHEMA = {
+  rich_text: () => ({ rich_text: {} }), number: () => ({ number: { format: 'number' } }),
+  select: () => ({ select: { options: [] } }), multi_select: () => ({ multi_select: { options: [] } }),
+  status: () => ({ status: { options: [] } }),
+  date: () => ({ date: {} }), phone_number: () => ({ phone_number: {} }),
+  checkbox: () => ({ checkbox: {} }), url: () => ({ url: {} }), email: () => ({ email: {} }),
+};
+
+async function addDataSourceProperty(token, { dataSourceId, name, type, relationDataSourceId }) {
+  if (type === 'title' || !PROPERTY_SCHEMA[type] && type !== 'relation') throw new Error(`Kairos cannot add a ${type} property`);
+  const notion = client(token);
+  const schema = type === 'relation'
+    ? relationDataSourceId ? { relation: { data_source_id: relationDataSourceId, type: 'single_property', single_property: {} } } : null
+    : PROPERTY_SCHEMA[type]();
+  if (!schema) throw new Error('Choose the related database before adding this relation');
+  const result = await notion.dataSources.update({ data_source_id: dataSourceId, properties: { [name]: schema } });
+  const property = result.properties?.[name];
+  if (!property) throw new Error('Notion updated the database, but did not return the new property. Refresh the database list.');
+  return { id: property.id, name, type: property.type };
+}
+
+const FIELD_TYPES = {
+  title: new Set(['title']), name: new Set(['title', 'rich_text']),
+  phone: new Set(['phone_number', 'rich_text']), whatsappId: new Set(['rich_text']),
+  lastActivity: new Set(['date']), meetingRequest: new Set(['rich_text', 'title']), meetingDate: new Set(['date']),
+  documentCount: new Set(['number']), role: new Set(['rich_text', 'select', 'status']), department: new Set(['select', 'status']),
+  tags: new Set(['multi_select']), description: new Set(['rich_text', 'title']), price: new Set(['number']), productId: new Set(['rich_text', 'number']),
+  sharedBy: new Set(['rich_text', 'title']), customer: new Set(['relation']), products: new Set(['relation']),
+  items: new Set(['rich_text', 'title']), status: new Set(['select', 'status']), orderDate: new Set(['date']),
+  from: new Set(['rich_text', 'title']), whatsappOrderId: new Set(['rich_text', 'number']), amount: new Set(['number']), due: new Set(['date']),
+  invoiceNumber: new Set(['rich_text', 'number', 'title']), supplier: new Set(['rich_text', 'title']), invoiceDate: new Set(['date']),
+  subtotal: new Set(['number']), tax: new Set(['number']), total: new Set(['number']), notes: new Set(['rich_text', 'title']),
+};
+
+function validateMappings(databases, config) {
+  const bySource = new Map(databases.map((db) => [db.dataSourceId, db]));
+  const destinations = config?.destinations || {};
+  const fields = config?.fields || {};
+  for (const [entity, target] of Object.entries(destinations)) {
+    if (!target?.dataSourceId || !bySource.has(target.dataSourceId)) throw new Error(`Choose an available Notion database for ${entity}`);
+    const db = bySource.get(target.dataSourceId);
+    const chosen = fields[entity] || {};
+    const selectedProperties = Object.entries(chosen).filter(([, propertyId]) => propertyId).map(([, propertyId]) => propertyId);
+    if (new Set(selectedProperties).size !== selectedProperties.length) throw new Error(`Each ${entity} field must map to a different Notion property`);
+    for (const [field, propertyId] of Object.entries(chosen)) {
+      if (!propertyId) continue;
+      const property = db.properties.find((p) => p.id === propertyId);
+      if (!property) throw new Error(`The mapped ${field} property is missing from ${db.title}`);
+      const expected = FIELD_TYPES[field];
+      if (expected && !expected.has(property.type)) throw new Error(`${property.name} cannot store ${field} values`);
+      if (field === 'customer' && destinations.contacts) {
+        const contactTarget = bySource.get(destinations.contacts.dataSourceId);
+        const relationMatches = property.relation?.dataSourceId === contactTarget?.dataSourceId || property.relation?.databaseId === contactTarget?.id;
+        if (property.relation && !relationMatches) throw new Error(`${property.name} must relate to the selected Contacts database`);
+      }
+    }
+    const title = db.properties.find((p) => p.type === 'title');
+    if (!title) throw new Error(`${db.title} has no title property`);
+    const titleField = entity === 'contacts' || entity === 'employees' ? 'name' : 'title';
+    if (chosen[titleField] !== title.id) throw new Error(`${db.title} needs its title property mapped to ${titleField}`);
+  }
+  return { destinations: Object.fromEntries(Object.entries(destinations).map(([entity, target]) => {
+    const db = bySource.get(target.dataSourceId);
+    return [entity, { id: db.id, databaseId: db.id, dataSourceId: db.dataSourceId, title: db.title, url: db.url, properties: db.properties }];
+  })), fields };
+}
+
 async function children(n, blockId) {
   const out = [];
   let cursor;
@@ -75,12 +192,12 @@ function pickParent(pages) {
   return pages.find((p) => p.title.trim().toLowerCase() === 'kairos') || pages.find((p) => p.top) || pages[0];
 }
 
-// Idempotent: finds or creates the Kairos page and its four databases, adds any missing columns,
+// Idempotent: finds or creates the Kairos page and its recommended databases, adds missing columns,
 // and recreates a database the user deleted. Safe to run on every boot.
-async function ensure(token, parent) {
+async function ensure(token, parent, { useParentAsHome = false } = {}) {
   const n = client(token);
   let home = parent;
-  if (parent.title.trim().toLowerCase() !== 'kairos') {
+  if (!useParentAsHome && parent.title.trim().toLowerCase() !== 'kairos') {
     const existing = (await children(n, parent.id)).find((b) => b.type === 'child_page' && b.child_page.title === 'Kairos');
     home = existing
       ? { id: existing.id }
@@ -88,7 +205,7 @@ async function ensure(token, parent) {
           parent: { type: 'page_id', page_id: parent.id },
           icon: { type: 'emoji', emoji: '🐈‍⬛' },
           properties: { title: { title: txt('Kairos') } },
-          children: [{ type: 'callout', callout: { icon: { type: 'emoji', emoji: '🐾' }, color: 'orange_background', rich_text: txt('Kairos files your WhatsApp meetings, documents and orders here. Rename or rearrange anything — just keep these four databases on this page.') } }],
+          children: [{ type: 'callout', callout: { icon: { type: 'emoji', emoji: '🐾' }, color: 'orange_background', rich_text: txt('Kairos files WhatsApp contacts, employees, products, orders, and invoices here. You can customize this page and its databases any time.') } }],
         });
   }
   const homePage = await n.pages.retrieve({ page_id: home.id });
@@ -119,12 +236,59 @@ async function ensure(token, parent) {
   await want('employees', base.employees);
   await want('products', base.products);
   await want('orders', schemas(dbs.contacts.ds, dbs.products.ds).orders); // relations need the ids above
+  await want('invoices', schemas(dbs.contacts.ds).invoices);
   return { homeId: home.id, homeUrl: homePage.url, dbs };
+}
+
+async function createFreshSetup(token, parentPage, title) {
+  const n = client(token);
+  const page = await n.pages.create({
+    parent: { type: 'page_id', page_id: parentPage.id },
+    icon: { type: 'emoji', emoji: '🐈‍⬛' },
+    properties: { title: { title: txt(title) } },
+    children: [{ type: 'callout', callout: { icon: { type: 'emoji', emoji: '🧪' }, color: 'orange_background', rich_text: txt('Isolated Kairos setup. Its databases are separate from other Kairos or personal databases in this workspace.') } }],
+  });
+  const setup = await ensure(token, { id: page.id, title, top: false, useParentAsHome: true }, { useParentAsHome: true });
+  return { ...setup, title, url: page.url };
 }
 
 function createLogger(getCfg, saveCfg) {
   const n = () => client(getCfg().notion.token);
   const dbs = () => getCfg().notion.dbs;
+  const mapped = () => !!getCfg().notion?.mapping;
+  const destination = (entity) => getCfg().notion?.mapping?.destinations?.[entity] || dbs()?.[entity];
+  const property = (entity, field) => {
+    const dest = destination(entity);
+    const id = getCfg().notion?.mapping?.fields?.[entity]?.[field];
+    return id && dest?.properties?.find((p) => p.id === id);
+  };
+  function valueFor(p, value) {
+    if (!p || value === undefined) return null;
+    switch (p.type) {
+      case 'title': return { title: txt(value) };
+      case 'rich_text': return { rich_text: txt(value) };
+      case 'phone_number': return { phone_number: value == null ? null : String(value) };
+      case 'number': return { number: value == null || value === '' ? null : Number(value) };
+      case 'date': return { date: value == null ? null : { start: String(value) } };
+      case 'select': return { select: value == null ? null : { name: String(value) } };
+      case 'status': return { status: value == null ? null : { name: String(value) } };
+      case 'multi_select': return { multi_select: (Array.isArray(value) ? value : [value]).filter(Boolean).map((name) => ({ name: String(name) })) };
+      case 'relation': return { relation: value ? [{ id: value }] : [] };
+      case 'url': return { url: value || null };
+      case 'email': return { email: value || null };
+      case 'checkbox': return { checkbox: !!value };
+      default: return null;
+    }
+  }
+  function mappedProperties(entity, values) {
+    const out = {};
+    for (const [field, value] of Object.entries(values)) {
+      const p = property(entity, field);
+      const body = valueFor(p, value);
+      if (body) out[p.id] = body;
+    }
+    return out;
+  }
   const today = () => new Date().toISOString();
 
   async function person(chatId, info) {
@@ -134,16 +298,21 @@ function createLogger(getCfg, saveCfg) {
     if (known && known.db === db) return known;
     if (known) {
       // Role changed: move the page (timeline included) between Contacts and Employees.
-      const moved = await n().pages.move({ page_id: known.pageId, parent: { type: 'data_source_id', data_source_id: dbs()[db].ds } });
+      const target = destination(db);
+      const moved = await n().pages.move({ page_id: known.pageId, parent: { type: 'data_source_id', data_source_id: target.dataSourceId || target.ds } });
       await n().pages.update({ page_id: known.pageId, icon: { type: 'emoji', emoji: db === 'employees' ? '🧑‍💼' : '👤' } });
       Object.assign(known, { db, url: moved.url || known.url });
       saveCfg();
       return known;
     }
     const page = await n().pages.create({
-      parent: { type: 'data_source_id', data_source_id: dbs()[db].ds },
+      parent: { type: 'data_source_id', data_source_id: destination(db).dataSourceId || destination(db).ds },
       icon: { type: 'emoji', emoji: db === 'employees' ? '🧑‍💼' : '👤' },
-      properties: {
+      properties: mapped() ? mappedProperties(db, {
+        name: info.name || info.number || chatId,
+        phone: info.number ? '+' + String(info.number).replace(/\D/g, '') : undefined,
+        whatsappId: chatId, lastActivity: today(), documentCount: 0,
+      }) : {
         Name: { title: txt(info.name || info.number || chatId) },
         ...(info.number ? { Phone: { phone_number: '+' + String(info.number).replace(/\D/g, '') } } : {}),
         'WhatsApp ID': { rich_text: txt(chatId) },
@@ -161,6 +330,11 @@ function createLogger(getCfg, saveCfg) {
   // Returns the new blocks as undo entries, so a wrongly-filed item can be taken back out.
   const append = async (pageId, children) => (await n().blocks.children.append({ block_id: pageId, children })).results.map((b) => ({ block: b.id }));
   const touch = (pageId, extra = {}) => n().pages.update({ page_id: pageId, properties: { 'Last Activity': { date: { start: today() } }, ...extra } });
+  const touchPerson = async (p, fields = {}) => {
+    const properties = mapped() ? mappedProperties(p.db, { lastActivity: today(), ...fields })
+      : { 'Last Activity': { date: { start: today() } }, ...fields };
+    if (Object.keys(properties).length) return n().pages.update({ page_id: p.pageId, properties });
+  };
 
   return {
     person,
@@ -169,19 +343,48 @@ function createLogger(getCfg, saveCfg) {
       const p = await person(chatId, info);
       const when = ev.when ? ` — ${ev.when.replace('T', ' ').slice(0, 16)}` : '';
       const undo = await append(p.pageId, [{ type: 'to_do', to_do: { rich_text: txt(`📅 Meeting request${when}: "${ev.title}" · ${stamp()}`), checked: false } }]);
-      await touch(p.pageId, { 'Meeting Request': { rich_text: txt(ev.title) }, ...(ev.when ? { 'Meeting Date': { date: { start: ev.when } } } : {}) });
+      if (mapped()) await touchPerson(p, { meetingRequest: ev.title, ...(ev.when ? { meetingDate: ev.when } : {}) });
+      else await touch(p.pageId, { 'Meeting Request': { rich_text: txt(ev.title) }, ...(ev.when ? { 'Meeting Date': { date: { start: ev.when } } } : {}) });
       return { url: p.url, undo };
     },
 
     async important(chatId, info, ev) {
       const p = await person(chatId, info);
       const undo = await append(p.pageId, [callout('💬', `${ev.title} · ${stamp()}`, 'gray_background')]);
-      await touch(p.pageId);
+      await touchPerson(p);
       return { url: p.url, undo };
     },
 
     async document(chatId, info, ev, file) {
       const p = await person(chatId, info);
+      let invoicePage = null;
+      let filePageId = p.pageId;
+      if (ev.invoiceApproved && ev.invoice && destination('invoices')) {
+        const fields = ev.invoice;
+        const label = [fields.supplier, fields.invoiceNumber && `#${fields.invoiceNumber}`].filter(Boolean).join(' ') || file.name;
+        const invoiceTarget = destination('invoices');
+        const properties = mapped() ? mappedProperties('invoices', {
+          title: label, invoiceNumber: fields.invoiceNumber, supplier: fields.supplier,
+          invoiceDate: fields.invoiceDate, subtotal: fields.subtotal, tax: fields.tax,
+          total: fields.total, due: fields.due, customer: p.pageId, notes: ev.title || file.name,
+        }) : {
+          Invoice: { title: txt(label) },
+          ...(fields.invoiceNumber ? { 'Invoice Number': { rich_text: txt(fields.invoiceNumber) } } : {}),
+          ...(fields.supplier ? { Supplier: { rich_text: txt(fields.supplier) } } : {}),
+          ...(fields.invoiceDate ? { 'Invoice Date': { date: { start: fields.invoiceDate } } } : {}),
+          ...(fields.subtotal != null ? { Subtotal: { number: Number(fields.subtotal) } } : {}),
+          ...(fields.tax != null ? { Tax: { number: Number(fields.tax) } } : {}),
+          ...(fields.total != null ? { Total: { number: Number(fields.total) } } : {}),
+          ...(fields.due ? { Due: { date: { start: fields.due } } } : {}),
+          ...(p.db === 'contacts' ? { Customer: { relation: [{ id: p.pageId }] } } : {}),
+          Notes: { rich_text: txt(ev.title || file.name) },
+        };
+        invoicePage = await n().pages.create({
+          parent: { type: 'data_source_id', data_source_id: invoiceTarget.dataSourceId || invoiceTarget.ds },
+          properties,
+        });
+        filePageId = invoicePage.id;
+      }
       const block = [];
       try {
         if (file.buffer.length > 20 * 1024 * 1024) throw new Error('over the 20 MB single-upload limit');
@@ -193,15 +396,40 @@ function createLogger(getCfg, saveCfg) {
         // Free Notion workspaces cap uploads at 5 MB — the file is still safe on disk.
         block.push(callout('📎', `${file.name} saved on this PC: ${file.localPath} (not uploaded: ${e.message})`, 'orange_background'));
       }
-      const undo = await append(p.pageId, block);
+      const undo = await append(filePageId, block);
+      if (invoicePage) {
+        undo.push({ page: invoicePage.id });
+        const summary = [ev.invoice.supplier, ev.invoice.invoiceNumber && `#${ev.invoice.invoiceNumber}`, ev.invoice.total != null && `Total ${ev.invoice.total}`].filter(Boolean).join(' · ');
+        undo.push(...await append(p.pageId, [callout('🧾', `Invoice filed${summary ? `: ${summary}` : ''} · ${stamp()}`, 'orange_background')]));
+      }
       p.docs = (p.docs || 0) + 1;
       saveCfg();
-      await touch(p.pageId, { Documents: { number: p.docs } });
-      return { url: p.url, undo };
+      if (mapped()) await touchPerson(p, { documentCount: p.docs });
+      else await touch(p.pageId, { Documents: { number: p.docs } });
+      return { url: invoicePage?.url || p.url, undo };
     },
 
     async order(chatId, info, ev) {
       const p = await person(chatId, info);
+      if (mapped()) {
+        const target = destination('orders');
+        const fields = {
+          title: ev.title, items: ev.itemsText || ev.text,
+          ...(p.db === 'contacts' ? { customer: p.pageId } : {}),
+          ...(ev.amount ? { amount: ev.amount } : {}), ...(ev.due ? { due: ev.due } : {}),
+          status: 'New', orderDate: today(), from: info.name || chatId,
+          ...(ev.orderId ? { whatsappOrderId: ev.orderId } : {}),
+        };
+        if (!target) {
+          const undo = await append(p.pageId, [callout('🧾', `Order: ${ev.title} · ${fields.items}${ev.amount ? ` · ${ev.amount}` : ''} · ${stamp()}`, 'orange_background')]);
+          await touchPerson(p);
+          return { url: p.url, undo };
+        }
+        const page = await n().pages.create({ parent: { type: 'data_source_id', data_source_id: target.dataSourceId }, properties: mappedProperties('orders', fields) });
+        const undo = await append(p.pageId, [callout('🧾', `Order logged: ${ev.title} · ${stamp()}`, 'orange_background')]);
+        await touchPerson(p);
+        return { url: page.url, undo: [{ page: page.id }, ...undo], orderPage: page.id };
+      }
       const page = await n().pages.create({
         parent: { type: 'data_source_id', data_source_id: dbs().orders.ds },
         properties: {
@@ -225,16 +453,20 @@ function createLogger(getCfg, saveCfg) {
     async orderChange(chatId, info, ev) {
       const target = ev.target;
       const page = await n().pages.retrieve({ page_id: target.orderPage });
-      const old = page.properties?.Items?.rich_text?.map((r) => r.plain_text).join('') || '';
+      const mappedItems = mapped() ? property('orders', 'items') : null;
+      const old = (mappedItems ? page.properties?.[mappedItems.id] : page.properties?.Items)?.rich_text?.map((r) => r.plain_text).join('') || '';
       const items = ev.itemsText || ev.text;
-      const props = ev.change === 'cancel' ? { Status: { select: { name: 'Cancelled' } } }
-        : { Items: { rich_text: txt(ev.change === 'add' ? `${old}; ${items}` : items) }, ...(ev.due ? { Due: { date: { start: ev.due } } } : {}) };
+      const props = mapped()
+        ? mappedProperties('orders', ev.change === 'cancel' ? { status: 'Cancelled' }
+          : { items: ev.change === 'add' ? `${old}; ${items}` : items, ...(ev.due ? { due: ev.due } : {}) })
+        : ev.change === 'cancel' ? { Status: { select: { name: 'Cancelled' } } }
+          : { Items: { rich_text: txt(ev.change === 'add' ? `${old}; ${items}` : items) }, ...(ev.due ? { Due: { date: { start: ev.due } } } : {}) };
       await n().pages.update({ page_id: target.orderPage, properties: props });
       const label = { add: 'Added', replace: 'Changed', cancel: 'Cancelled' }[ev.change];
       const undo = await append(target.orderPage, [callout('✏️', `${label}: "${ev.text}" · ${stamp()}`, 'gray_background')]);
       const p = await person(chatId, info);
       undo.push(...(await append(p.pageId, [callout('🧾', `Order ${label.toLowerCase()}: ${ev.title} · ${stamp()}`, 'orange_background')])));
-      await touch(p.pageId);
+      await touchPerson(p);
       return { url: page.url, undo, orderPage: target.orderPage };
     },
 
@@ -249,12 +481,29 @@ function createLogger(getCfg, saveCfg) {
       const cancel = ev.change === 'cancel';
       const when = ev.when ? ` — ${ev.when.replace('T', ' ').slice(0, 16)}` : '';
       const undo = await append(p.pageId, [{ type: 'to_do', to_do: { rich_text: txt(`📅 ${cancel ? 'Meeting cancelled' : `Meeting moved${when}`}: "${ev.title}" · ${stamp()}`), checked: cancel } }]);
-      await touch(p.pageId, cancel ? { 'Meeting Date': { date: null } } : ev.when ? { 'Meeting Date': { date: { start: ev.when } } } : {});
+      if (mapped()) await touchPerson(p, cancel ? { meetingDate: null } : ev.when ? { meetingDate: ev.when } : {});
+      else await touch(p.pageId, cancel ? { 'Meeting Date': { date: null } } : ev.when ? { 'Meeting Date': { date: { start: ev.when } } } : {});
       return { url: p.url, undo };
     },
 
     async product(chatId, info, ev) {
       const pr = ev.product || {};
+      if (mapped()) {
+        const target = destination('products');
+        if (!target) {
+          const p = await person(chatId, info);
+          const undo = await append(p.pageId, [callout('📦', `Product shared: ${pr.title || ev.title} · ${stamp()}`, 'orange_background')]);
+          await touchPerson(p);
+          return { url: p.url, undo };
+        }
+        const page = await n().pages.create({ parent: { type: 'data_source_id', data_source_id: target.dataSourceId }, properties: mappedProperties('products', {
+          title: pr.title || ev.title,
+          ...(pr.description ? { description: pr.description } : {}),
+          ...(pr.price != null ? { price: pr.price } : {}), ...(pr.productId ? { productId: pr.productId } : {}),
+          ...(info.name ? { sharedBy: info.name } : {}),
+        }) });
+        return { url: page.url, undo: [{ page: page.id }] };
+      }
       const page = await n().pages.create({
         parent: { type: 'data_source_id', data_source_id: dbs().products.ds },
         properties: {
@@ -279,4 +528,4 @@ function createLogger(getCfg, saveCfg) {
   };
 }
 
-module.exports = { connect, ensure, pickParent, createLogger };
+module.exports = { connect, listDatabases, addDataSourceProperty, FIELD_TYPES, validateMappings, ensure, createFreshSetup, pickParent, createLogger };

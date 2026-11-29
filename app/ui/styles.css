@@ -113,6 +113,9 @@ h2 { font-size: 18px; font-weight: 600; margin: 0 0 4px; letter-spacing: -.01em;
 .btn[disabled] { opacity: .45; pointer-events: none; }
 .input { width: 100%; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg); outline: none; transition: border .15s, box-shadow .15s; }
 .input:focus { border-color: var(--accent-2); box-shadow: 0 0 0 4px var(--accent-soft); }
+select.input, select.role { -webkit-appearance: none; appearance: none; padding-right: 40px; cursor: pointer; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%235d554b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m7 10 5 5 5-5'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 13px center; background-size: 16px; }
+select.input option, select.role option { background: var(--bg); color: var(--ink); }
+select.input:disabled, select.role:disabled { opacity: .55; cursor: wait; }
 .search { position: relative; flex: 1; }
 .search svg { position: absolute; left: 13px; top: 50%; transform: translateY(-50%); color: var(--ink-3); }
 .search .input { padding-left: 40px; }
@@ -202,12 +205,29 @@ h2 { font-size: 18px; font-weight: 600; margin: 0 0 4px; letter-spacing: -.01em;
 .db-card { display: flex; gap: 14px; align-items: center; padding: 18px; }
 .db-card .em { font-size: 26px; width: 48px; height: 48px; border-radius: 14px; background: var(--surface); display: grid; place-items: center; }
 .db-card b { display: block; font-weight: 600; }
+.notion-paths { margin-bottom: 18px; }
+.notion-paths .card { display: flex; flex-direction: column; align-items: flex-start; justify-content: space-between; gap: 18px; min-height: 174px; }
+.notion-paths .card.selected { border-color: #f4bb8d; background: linear-gradient(145deg, #fffaf5, #fff 70%); box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow); }
+.notion-connection-actions { justify-content: flex-end; flex-wrap: nowrap; }
+.notion-path-copy { flex: 1; }
+.notion-path-copy .sub { max-width: 390px; }
+.notion-section-title { margin: 24px 0 4px; }
 .pages { display: flex; flex-direction: column; gap: 6px; max-height: 300px; overflow-y: auto; margin-top: 12px; }
 .page-opt { all: unset; display: flex; gap: 10px; align-items: center; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); cursor: pointer; }
 .page-opt:hover { background: var(--surface); }
 .page-opt.sel { border-color: var(--accent); background: var(--accent-soft); }
 .field { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
 .field label { font-weight: 600; font-size: 13px; }
+.mapping-field { gap: 7px; min-width: 0; }
+.mapping-field > span { color: var(--ink-2); font-size: 13px; font-weight: 600; }
+.mapping-control { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mapping-control select { flex: 1; min-width: 0; }
+.add-property { flex: none; min-height: 42px; }
+.property-create { margin-top: 8px; padding: 14px; border: 1px solid #f4d8bf; border-radius: 14px; background: var(--surface); }
+.property-create p { margin: 0; }
+.property-create-grid { display: grid; grid-template-columns: 1.3fr 1fr; gap: 12px; }
+.property-create-grid .field { margin-top: 10px; }
+.property-create .row-actions { justify-content: flex-start; }
 .hint { font-size: 12px; color: var(--ink-3); line-height: 1.5; }
 code { background: var(--surface-2); padding: 1px 6px; border-radius: 6px; font-size: 12px; }
 

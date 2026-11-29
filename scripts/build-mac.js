@@ -17,6 +17,7 @@ fs.rmSync(OUT, { recursive: true, force: true });
 copy('engine', 'payload/app/engine', (f) => !f.endsWith('.test.js'));
 copy('app/ui', 'payload/app/app/ui');
 copy('node_modules/@notionhq/client', 'payload/app/node_modules/@notionhq/client');
+copy('node_modules/pdfjs-dist', 'payload/app/node_modules/pdfjs-dist');
 const pkg = require(path.join(ROOT, 'package.json'));
 fs.writeFileSync(path.join(OUT, 'payload/app/package.json'), JSON.stringify({ name: pkg.name, version: pkg.version, private: true }, null, 2));
 

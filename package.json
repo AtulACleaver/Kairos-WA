@@ -60,7 +60,8 @@
     "afterPack": "scripts/after-pack.js"
   },
   "dependencies": {
-    "@notionhq/client": "^5.27.0"
+    "@notionhq/client": "^5.27.0",
+    "pdfjs-dist": "^6.5.438"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.9.4",
@@ -68,6 +69,7 @@
     "electron-builder": "^26.15.3"
   },
   "kairos": {
-    "releases": "LovekeshAnand/Kairos-WA"
+    "releases": "AtulACleaver/Kairos-WA",
+    "notionOAuthBroker": "https://kairos-notion-oauth.oauth-broker.workers.dev"
   }
 }

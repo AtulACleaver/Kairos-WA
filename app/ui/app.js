@@ -26,7 +26,7 @@ const icon = (n, s = 18) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24"
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const $ = (s) => document.querySelector(s);
 
-const S = { snap: null, view: 'home', contacts: null, contactsErr: null, filter: 'all', q: '', actFilter: 'all', pages: null, busy: {}, loginItem: null };
+const S = { snap: null, view: 'home', contacts: null, contactsErr: null, filter: 'all', q: '', actFilter: 'all', pages: null, databases: null, mappingDraft: null, editNotionMappings: false, notionSetupMode: null, notionPages: null, notionCreateParentId: '', freshSetupTitle: '', addProperty: null, busy: {}, loginItem: null };
 let conn;
 
 // OS actions: a desktop shell (Tauri/Electron) may provide some of them; the engine does the rest.
@@ -124,13 +124,18 @@ function render() {
 
 function renderModal() {
   const w = S.snap.wa;
-  $('#modal').innerHTML = w.relogin && w.status === 'qr_ready' && w.qr ? `
+  const qr = w.relogin && w.status === 'qr_ready' && w.qr ? `
     <div class="modal">
       ${qrBox(w.qr)}
       <h2>Your WhatsApp session ended</h2>
       <p class="sub">Scan to pick up where Kairos left off. Open WhatsApp → <b>Settings</b> → <b>Linked devices</b> → <b>Link a device</b>.</p>
       <p class="hint mt">This usually happens when the phone was offline for about two weeks. Messages from the last 7 days are caught up once you're linked again. This closes on its own once you're connected.</p>
     </div>` : '';
+  const entry = S.invoiceReviewId && S.snap.activity.find((a) => a.id === S.invoiceReviewId);
+  const extraction = entry?.extractionReview;
+  const fields = [['invoiceNumber', 'Invoice number', 'text'], ['supplier', 'Supplier', 'text'], ['invoiceDate', 'Invoice date', 'date'], ['subtotal', 'Subtotal', 'number'], ['tax', 'Tax', 'number'], ['total', 'Total amount', 'number'], ['due', 'Due date (YYYY-MM-DD)', 'date']];
+  const review = entry && extraction ? `<div class="modal"><div class="card"><div class="page-head"><div><h2>Review invoice details</h2><p class="sub">These values were extracted on this computer. Confirm or correct them before Kairos files this document.</p></div><button class="btn small ghost" data-act="invoice-review-close">Close</button></div><p class="hint">${extraction.textAvailable ? `Text found in PDF · confidence ${Math.round((extraction.confidence || 0) * 100)}%` : 'No selectable text was found. This may be a scanned PDF; you can still attach it without extracted fields.'}</p><div class="grid g2">${fields.map(([key, label, type]) => `<label class="field"><span>${label}</span><input class="input" type="${type}" data-invoice-field="${key}" value="${esc(extraction.fields?.[key]?.value ?? '')}" /></label>`).join('')}</div><div class="row-actions mt"><button class="btn accent" data-act="invoice-save" ${S.busy.ireview ? 'disabled' : ''}>Save and file</button><button class="btn ghost" data-act="invoice-attach-only" ${S.busy.ireview ? 'disabled' : ''}>Attach file only</button></div></div></div>` : '';
+  $('#modal').innerHTML = qr + review;
 }
 
 // --- banners + health -----------------------------------------------------------------------
@@ -155,7 +160,19 @@ function banners() {
   const ob = s.outbox;
   if (ob?.pending) out.push(banner('bad', 'notion', `<b>${ob.pending} item${ob.pending > 1 ? 's' : ''} couldn't reach Notion.</b> ${ob.nextAt ? `Retrying ${ago(new Date(ob.nextAt).toISOString())}.` : ''} ${s.health.notion.error ? `<span class="muted">${esc(s.health.notion.error)}</span>` : ''}`,
     `<button class="btn small ghost" data-act="retry" ${S.busy.retry ? 'disabled' : ''}>Retry now</button>`));
-  if (ob?.waiting && !notionReady()) out.push(banner('warn', 'notion', `<b>${ob.waiting} item${ob.waiting > 1 ? 's are' : ' is'} waiting for Notion.</b> They file themselves as soon as you connect.`, `<button class="btn small ghost" data-nav="notion">Connect Notion</button>`));
+  if (ob?.waiting) {
+    const action = !s.notion
+      ? `<button class="btn small ghost" data-nav="notion">Connect Notion</button>`
+      : !notionReady()
+        ? `<button class="btn small ghost" data-nav="notion">Finish Notion setup</button>`
+        : `<button class="btn small ghost" data-act="retry" ${S.busy.retry ? 'disabled' : ''}>Retry now</button>`;
+    const message = !s.notion
+      ? 'They’ll stay here until you connect Notion and choose databases.'
+      : !notionReady()
+        ? 'Notion is connected. Choose databases to let Kairos file them.'
+        : 'Notion is ready. These items are queued to be filed.';
+    out.push(banner('warn', 'notion', `<b>${ob.waiting} item${ob.waiting > 1 ? 's are' : ' is'} waiting.</b> ${message}`, action));
+  }
   return out.length ? `<div class="banners">${out.join('')}</div>` : '';
 }
 
@@ -190,6 +207,75 @@ function healthStrip() {
 
 const qrBox = (qr) => `<div class="qr-wrap"><img class="qr" src="${esc(qr)}" alt="WhatsApp QR code" /><img class="cat" src="assets/logo.png" alt="" /></div>`;
 
+function mappingDraftFromState() {
+  const old = S.snap?.notion?.mapping;
+  return old ? { destinations: Object.fromEntries(Object.entries(old.destinations || {}).map(([k, v]) => [k, v.dataSourceId])), fields: structuredClone(old.fields || {}) }
+    : { destinations: {}, fields: {} };
+}
+
+function guessEntityMapping(entity, sourceId) {
+  const db = (S.databases || []).find((x) => x.dataSourceId === sourceId);
+  if (!db) return;
+  const spec = NOTION_DESTINATIONS[entity];
+  const fields = {};
+  for (const [key, , aliases] of spec.fields) {
+    const supported = MAP_TYPES[key] || [];
+    let prop = (key === 'name' || key === 'title') ? db.properties.find((p) => p.type === 'title')
+      : db.properties.find((p) => supported.includes(p.type) && aliases.some((a) => p.name.toLowerCase().trim() === a));
+    if (prop) fields[key] = prop.id;
+  }
+  S.mappingDraft.fields[entity] = fields;
+}
+
+function propertyTypeLabel(type) { return type.replace(/_/g, ' ').replace(/\b\w/g, (x) => x.toUpperCase()); }
+function propertyTypeOptions(field) { return (MAP_TYPES[field] || []).filter((type) => type !== 'title' && type !== 'status'); }
+
+function addPropertyForm(entity, field) {
+  const d = S.addProperty;
+  if (d?.entity !== entity || d?.field !== field) return '';
+  const types = propertyTypeOptions(field);
+  return `<div class="property-create"><p class="hint">This adds a property to the selected Notion database for all its rows.</p><div class="property-create-grid"><label class="field"><span>Property name</span><input class="input" data-property-name value="${esc(d.name)}" maxlength="80" /></label><label class="field"><span>Type</span><select class="input" data-property-type>${types.map((type) => `<option value="${esc(type)}" ${d.type === type ? 'selected' : ''}>${esc(propertyTypeLabel(type))}</option>`).join('')}</select></label></div><div class="row-actions mt"><button class="btn small accent" data-act="notion-add-property" data-entity="${esc(entity)}" data-field="${esc(field)}" ${S.busy.nproperty ? 'disabled' : ''}>${S.busy.nproperty ? 'Adding…' : 'Create property'}</button><button class="btn small ghost" data-act="notion-cancel-property">Cancel</button></div></div>`;
+}
+
+function renderMappingForm() {
+  if (!S.databases) return `<div class="card"><h2>Choose your existing databases</h2><p class="sub">Kairos reads databases shared with this Notion connection. It changes a schema only when you explicitly add a property beside a field.</p><button class="btn accent" data-act="notion-load-databases" ${S.busy.ndbs ? 'disabled' : ''}>${S.busy.ndbs ? 'Loading shared databases…' : 'Load shared databases'}</button></div>`;
+  if (!S.databases.length) return `<div class="card"><h2>No shared databases found</h2><p class="sub">Share each database with Kairos in Notion, then refresh the list. OAuth search may take a short time to show newly shared content.</p><button class="btn accent" data-act="notion-load-databases" ${S.busy.ndbs ? 'disabled' : ''}>${S.busy.ndbs ? 'Refreshing…' : 'Refresh database list'}</button><button class="btn ghost mt" data-act="notion-setup-back">Back to setup choices</button></div>`;
+  const blocks = Object.entries(NOTION_DESTINATIONS).map(([entity, spec]) => {
+    const selected = S.mappingDraft?.destinations?.[entity] || '';
+    const db = S.databases.find((x) => x.dataSourceId === selected);
+    const fields = spec.fields.map(([key, label]) => {
+      if (!db) return '';
+      const types = MAP_TYPES[key] || [];
+      const choices = db.properties.filter((p) => types.includes(p.type));
+      const current = S.mappingDraft.fields?.[entity]?.[key] || '';
+      const requiredTitle = (entity === 'contacts' || entity === 'employees' ? key === 'name' : key === 'title');
+      if (requiredTitle) {
+        const titleProp = db.properties.find((p) => p.id === current) || db.properties.find((p) => p.type === 'title');
+        return `<label class="field"><span>${esc(label)} · required</span><div class="input">${titleProp ? `${esc(titleProp.name)} · title` : 'No title property found'}</div></label>`;
+      }
+      const typesForCreate = propertyTypeOptions(key);
+      const addButton = typesForCreate.length ? `<button class="btn small ghost add-property" data-add-property="${esc(entity)}.${esc(key)}">+ Add property</button>` : '';
+      return `<div class="field mapping-field"><span>${esc(label)}</span><div class="mapping-control"><select class="input" data-map-property="${esc(entity)}" data-field="${esc(key)}"><option value="">Leave unmapped</option>${choices.map((p) => `<option value="${esc(p.id)}" ${current === p.id ? 'selected' : ''}>${esc(p.name)} · ${esc(propertyTypeLabel(p.type))}</option>`).join('')}</select>${addButton}</div>${addPropertyForm(entity, key)}</div>`;
+    }).join('');
+    return `<section class="card"><div class="set" style="padding-top:0"><div class="t"><b>${esc(spec.label)}${spec.required ? ' · required' : ' · optional'}</b><small>${spec.required ? 'People and timeline destination' : 'Select this if you want separate rows for these messages'}</small></div></div><label class="field"><span>Database</span><select class="input" data-map-destination="${esc(entity)}"><option value="">${spec.required ? 'Select a database' : 'Skip this destination'}</option>${S.databases.map((x) => `<option value="${esc(x.dataSourceId)}" ${selected === x.dataSourceId ? 'selected' : ''}>${esc(x.title)} · ${x.properties.length} properties</option>`).join('')}</select></label>${db ? `<div class="grid g2 mt">${fields}</div><small class="hint">${esc(db.title)} · ${db.properties.length} properties discovered</small>` : ''}</section>`;
+  }).join('');
+  return `<div class="grid">${blocks}</div><div class="row-actions mt"><button class="btn accent" data-act="notion-save-mapping" ${S.busy.nmap ? 'disabled' : ''}>${S.busy.nmap ? 'Saving mappings…' : 'Save database mappings'}</button><button class="btn ghost" data-act="notion-load-databases" ${S.busy.ndbs ? 'disabled' : ''}>Refresh database list</button></div>`;
+}
+
+function notionSetupOptions() {
+  const mapping = S.notionSetupMode === 'map';
+  const creating = S.notionSetupMode === 'create';
+  return `<div class="grid g2 notion-paths">
+    <section class="card ${mapping ? 'selected' : ''}"><div class="notion-path-copy"><h2>Map existing databases</h2><p class="sub">Use your current Notion databases and match Kairos fields to their existing properties.</p></div><button class="btn ${mapping ? 'accent' : 'ghost'}" data-act="notion-mappings" ${mapping || S.busy.ndbs ? 'disabled' : ''}>${S.busy.ndbs ? 'Opening mapper…' : mapping ? 'Mapper open below' : 'Open database mapper'}</button></section>
+    <section class="card ${creating ? 'selected' : ''}"><div class="notion-path-copy"><h2>Create a new page and databases</h2><p class="sub">Create a fresh, isolated page with all five Kairos databases and recommended properties.</p></div><button class="btn ${creating ? 'accent' : 'ghost'}" data-act="notion-show-create" ${creating || S.busy.npages ? 'disabled' : ''}>${S.busy.npages ? 'Loading shared pages…' : creating ? 'Page setup open below' : 'Create a fresh database set'}</button></section>
+  </div>`;
+}
+
+function notionConnectionActions() {
+  const issue = S.snap.health.notion.ok === false;
+  return `<div class="row-actions notion-connection-actions"><button class="btn small ghost" data-act="notion-refresh" ${S.busy.nrefresh ? 'disabled' : ''}>${icon('refresh', 14)} ${S.busy.nrefresh ? 'Refreshing…' : 'Refresh connection'}</button><span class="pill ${issue ? 'bad' : 'good'}"><i></i>${issue ? 'Connection issue' : 'Connected'}</span></div>`;
+}
+
 // --- views ------------------------------------------------------------------------------------
 
 const VIEWS = {
@@ -199,7 +285,7 @@ const VIEWS = {
     const hello = hr < 5 ? 'Still up?' : hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : 'Good evening';
     const steps = [
       [waReady(), 'Connect WhatsApp', 'Link Kairos as a device — just like WhatsApp Web.', 'whatsapp'],
-      [notionReady(), 'Connect Notion', 'Kairos creates Products, Contacts, Employees and Orders.', 'notion'],
+      [notionReady(), 'Connect Notion', 'Choose your existing databases and map their properties.', 'notion'],
       [s.monitored > 0, 'Pick chats to watch', 'Only the DMs you choose are ever read.', 'chats'],
       [s.epsilon.phase === 'ready', 'Epsilon on-device model', s.epsilon.phase === 'installing' ? `Setting up… ${Math.round(s.epsilon.progress * 100)}%` : 'Sorts signal from noise, offline.', 'settings'],
     ];
@@ -270,38 +356,26 @@ const VIEWS = {
 
   notion() {
     const n = S.snap.notion;
+    if (n && S.notionSetupMode === 'map') return `<div class="page-head"><div><h1>Notion setup</h1><p class="sub">Connected to <b>${esc(n.workspace)}</b>. Choose a setup path any time.</p></div>${notionConnectionActions()}</div>${notionSetupOptions()}<h2 class="notion-section-title">Map existing databases</h2>${renderMappingForm()}`;
+    if (n && S.notionSetupMode === 'create') return `<div class="page-head"><div><h1>Notion setup</h1><p class="sub">Connected to <b>${esc(n.workspace)}</b>. Choose a setup path any time.</p></div>${notionConnectionActions()}</div>${notionSetupOptions()}
+      <div class="card mt"><h2>Create a fresh, isolated database set</h2><p class="sub">This creates a separate page and five new databases. Your existing databases stay untouched.</p><label class="field"><span>Put the new set inside</span><select class="input" data-notion-parent><option value="">Choose a shared Notion page</option>${(S.notionPages || []).map((p) => `<option value="${esc(p.id)}" ${S.notionCreateParentId === p.id ? 'selected' : ''}>${esc(p.title)}</option>`).join('')}</select></label><label class="field"><span>Name this test page</span><input class="input" data-fresh-title value="${esc(S.freshSetupTitle)}" maxlength="80" placeholder="Kairos Test - Sales Workflow" /></label><p class="hint mt">The new set becomes active in Kairos for testing. Switch back later through <b>Map existing databases</b>.</p>${S.notionPages === null ? '<p class="hint">Loading shared pages…</p>' : S.notionPages.length ? `<button class="btn accent mt" data-act="notion-create-schema" ${S.busy.ncreate ? 'disabled' : ''}>${S.busy.ncreate ? 'Creating databases…' : 'Create fresh set and use it'}</button>` : '<p class="hint">No shared pages were found. In Notion, share a page with this connection and try again.</p>'}</div>`;
     if (n?.ready) {
-      const meta = { contacts: ['🐈‍⬛', 'Contacts', 'Everyone you watch, with a timeline of meetings, files and notes'], employees: ['🧑‍💼', 'Employees', 'Team members you tag as Employee in Chats'], products: ['📦', 'Products', 'Catalog items shared with you'], orders: ['🧾', 'Orders', 'Orders detected in your DMs, linked to the contact'] };
-      const where = n.parent && n.parent.toLowerCase() !== 'kairos' ? `${esc(n.parent)} › Kairos` : 'Kairos';
+      const names = { contacts: 'Contacts and people', employees: 'Employees', orders: 'Orders', products: 'Products', invoices: 'Invoices and quotes' };
+      const destinations = Object.entries(n.dbs || {});
       return `
-        <div class="page-head"><div><h1>Notion</h1><p class="sub">Connected to <b>${esc(n.workspace)}</b>. Everything lives in <b>${where}</b> — you own it all.</p></div><span class="pill good"><i></i>Synced</span></div>
-        <div class="card db-card" style="margin-bottom:16px"><div class="em">🐾</div><div style="flex:1"><b>Your Kairos page</b><small class="muted">Kairos checks these databases every time it starts and quietly rebuilds any that go missing.</small></div><button class="btn small" data-ext="${esc(n.homeUrl)}">${icon('external', 14)} Open in Notion</button></div>
-        <div class="grid g2">${Object.entries(meta).map(([k, [em, t, d]]) => `<div class="card db-card"><div class="em">${em}</div><div style="flex:1"><b>${t}</b><small class="muted">${d}</small></div><button class="btn small ghost" data-ext="${esc(n.dbs[k])}">${icon('external', 14)} Open</button></div>`).join('')}</div>
+        <div class="page-head"><div><h1>Notion</h1><p class="sub">Connected to <b>${esc(n.workspace)}</b>. ${n.mapped ? 'Kairos writes into the original databases you selected.' : 'Kairos is using its existing generated setup.'}</p></div>${notionConnectionActions()}</div>
+        ${notionSetupOptions()}
+        <div class="grid g2">${destinations.map(([k, url]) => `<div class="card db-card"><div style="flex:1"><b>${esc(names[k] || k)}</b><small class="muted">${n.mapped ? 'Your selected Notion database' : 'Kairos-managed database'}</small></div>${url ? `<button class="btn small ghost" data-ext="${esc(url)}">${icon('external', 14)} Open</button>` : ''}</div>`).join('')}</div>
         <div class="card mt">
-          <div class="set" style="padding-top:0"><div class="t"><b>Move Kairos</b><small>Set Kairos up inside a different shared page. Your current databases stay where they are.</small></div><button class="btn small ghost" data-act="notion-pages" ${S.busy.npages ? 'disabled' : ''}>Choose page</button></div>
-          ${S.pages ? `<div class="pages" style="margin-bottom:12px">${S.pages.map((p) => `<button class="page-opt" data-move="${esc(p.id)}"><span>${esc(p.icon || '📄')}</span>${esc(p.title)}</button>`).join('')}</div>` : ''}
+          <div class="set" style="padding-top:0"><div class="t"><b>${n.mapped ? 'Database and property mappings' : 'Use your existing databases'}</b><small>${n.mapped ? 'Change where each kind of Kairos information is filed.' : 'Select existing databases and map their properties.'}</small></div><button class="btn small ghost" data-act="notion-mappings">${n.mapped ? 'Edit mappings' : 'Choose databases'}</button></div>
           <div class="set" style="padding-bottom:0"><div class="t"><b>Disconnect Notion</b><small>Kairos stops writing. Your databases and pages stay in Notion untouched.</small></div><button class="btn small danger" data-act="notion-off">Disconnect</button></div>
         </div>`;
     }
-    return `
-      <div class="page-head"><div><h1>Notion</h1><p class="sub">Paste one secret and Kairos builds everything for you.</p></div><span class="pill"><i></i>Not connected</span></div>
-      <div class="grid g2">
-        <div class="card">
-          <h2>Connect in three steps</h2>
-          <ol class="howto">
-            <li>Open <button class="link" data-ext="https://www.notion.so/profile/integrations">Notion integrations ${icon('external', 12)}</button> → <b>New integration</b>. Name it <b>Kairos</b>, type <b>Internal</b>, pick your workspace, save.</li>
-            <li>On the integration's page, copy the <b>Internal Integration Secret</b> (starts with <code>ntn_</code>).</li>
-            <li>In Notion, open any page (or make one called <b>Kairos</b>) → <b>•••</b> → <b>Connections</b> → add <b>Kairos</b>.</li>
-          </ol>
-          <div class="field"><label for="ntoken">Integration secret</label><input class="input" id="ntoken" type="password" placeholder="ntn_…" autocomplete="off" /><span class="hint">Stored only on this PC. Kairos only sees pages you connect it to.</span></div>
-          <button class="btn accent mt" data-act="notion-connect" ${S.busy.nconnect ? 'disabled' : ''}>${S.busy.nconnect ? 'Building your workspace…' : 'Connect & set up'}</button>
-        </div>
-        <div class="card">
-          <h2>What Kairos creates</h2>
-          <p class="sub">A <b>Kairos</b> page with four linked databases — or, if you shared a page called Kairos, right inside it.</p>
-          <div class="steps mt">${[['🐈‍⬛', 'Contacts', 'People you watch + their timeline'], ['🧑‍💼', 'Employees', 'Your team'], ['📦', 'Products', 'Catalog items shared in chats'], ['🧾', 'Orders', 'Linked to the contact who ordered']].map(([e, t, d]) => `<div class="step"><span class="num" style="background:var(--surface)">${e}</span><div class="txt"><b>${t}</b><small>${d}</small></div></div>`).join('')}</div>
-        </div>
-      </div>`;
+    if (n) return `<div class="page-head"><div><h1>Notion setup</h1><p class="sub">Connected to <b>${esc(n.workspace)}</b>. Choose a setup path.</p></div>${notionConnectionActions()}</div>
+      ${notionSetupOptions()}<div class="card mt"><div class="set" style="padding:0"><div class="t"><b>Disconnect Notion</b><small>Remove the saved connection from this computer.</small></div><button class="btn small danger" data-act="notion-off">Disconnect</button></div></div>`;
+    return `<div class="page-head"><div><h1>Notion</h1><p class="sub">Connect securely, then choose to map your databases or create a Kairos setup.</p></div><span class="pill"><i></i>Not connected</span></div>
+      <div class="grid g2"><div class="card"><h2>Connect with OAuth</h2><p class="sub">Notion opens its permission screen. Message processing and normal Notion API calls stay on this computer.</p><button class="btn accent mt" data-act="notion-oauth" ${S.busy.nconnect ? 'disabled' : ''}>${S.busy.nconnect ? 'Waiting for Notion…' : 'Connect with Notion'}</button><p class="hint mt">The callback service exchanges only the temporary authorization code.</p></div>
+      <div class="card"><h2>Use an integration token instead</h2><p class="sub">If OAuth is unavailable, paste your Notion internal integration token. Keep the token private; Kairos stores it in its local config.</p><label class="field"><span>Notion integration token</span><input class="input" id="ntoken" type="password" placeholder="ntn_… or secret_…" autocomplete="off" /></label><button class="btn ghost mt" data-act="notion-token-connect" ${S.busy.ntoken ? 'disabled' : ''}>${S.busy.ntoken ? 'Connecting…' : 'Connect with token'}</button></div></div>`;
   },
 
   activity() {
@@ -359,6 +433,15 @@ function emptyState(title, text, action = '') {
 const KIND = { meeting: 'Meeting request', document: 'Document', order: 'Order', important: 'Note', product: 'Product', gap: 'Offline' };
 const REFILE = [['meeting', 'Meeting'], ['order', 'Order'], ['important', 'Note'], ['noise', 'Not important (remove)']];
 
+const NOTION_DESTINATIONS = {
+  contacts: { label: 'Contacts', required: true, fields: [['name', 'Name', ['name', 'contact', 'person']], ['phone', 'Phone', ['phone', 'mobile', 'telephone']], ['whatsappId', 'WhatsApp ID', ['whatsapp id', 'chat id']], ['lastActivity', 'Last activity', ['last activity', 'updated', 'last contacted']], ['meetingRequest', 'Meeting request', ['meeting request', 'meeting']], ['meetingDate', 'Meeting date', ['meeting date', 'meeting time']], ['documentCount', 'Document count', ['documents', 'document count', 'files']] ] },
+  employees: { label: 'Employees', required: true, fields: [['name', 'Name', ['name', 'employee', 'person']], ['phone', 'Phone', ['phone', 'mobile', 'telephone']], ['whatsappId', 'WhatsApp ID', ['whatsapp id', 'chat id']], ['lastActivity', 'Last activity', ['last activity', 'updated']], ['role', 'Role', ['role', 'job title']], ['department', 'Department', ['department', 'team']], ['meetingRequest', 'Meeting request', ['meeting request', 'meeting']], ['meetingDate', 'Meeting date', ['meeting date', 'meeting time']], ['documentCount', 'Document count', ['documents', 'document count', 'files']] ] },
+  orders: { label: 'Orders', required: false, fields: [['title', 'Order name', ['order', 'name', 'title']], ['customer', 'Customer relation', ['customer', 'contact', 'client']], ['items', 'Items', ['items', 'products', 'description']], ['status', 'Status', ['status', 'stage']], ['orderDate', 'Order date', ['order date', 'created', 'date']], ['from', 'From', ['from', 'contact', 'customer']], ['whatsappOrderId', 'WhatsApp order ID', ['whatsapp order id', 'order id']], ['amount', 'Amount', ['amount', 'total', 'price']], ['due', 'Due date', ['due', 'due date', 'deadline']] ] },
+  products: { label: 'Products', required: false, fields: [['title', 'Product name', ['name', 'product', 'title']], ['description', 'Description', ['description', 'details']], ['price', 'Price', ['price', 'rate', 'amount']], ['productId', 'Product ID', ['product id', 'sku', 'id']], ['sharedBy', 'Shared by', ['shared by', 'from', 'contact']] ] },
+  invoices: { label: 'Invoices and quotes', required: false, fields: [['title', 'Document name', ['invoice', 'bill', 'document', 'title']], ['invoiceNumber', 'Invoice number', ['invoice number', 'invoice no', 'bill number']], ['supplier', 'Supplier', ['supplier', 'vendor', 'seller', 'from']], ['invoiceDate', 'Invoice date', ['invoice date', 'date']], ['subtotal', 'Subtotal', ['subtotal', 'sub total']], ['tax', 'Tax', ['tax', 'gst', 'vat']], ['total', 'Total amount', ['total', 'grand total', 'amount due']], ['due', 'Due date', ['due date', 'payment due']], ['customer', 'Contact relation', ['contact', 'customer', 'supplier']], ['notes', 'Notes', ['notes', 'details', 'description']] ] },
+};
+const MAP_TYPES = { name: ['title'], title: ['title'], phone: ['phone_number', 'rich_text'], whatsappId: ['rich_text'], lastActivity: ['date'], meetingRequest: ['rich_text', 'title'], meetingDate: ['date'], documentCount: ['number'], role: ['rich_text', 'select', 'status'], department: ['select', 'status'], items: ['rich_text', 'title'], status: ['select', 'status'], orderDate: ['date'], from: ['rich_text', 'title'], whatsappOrderId: ['rich_text', 'number'], amount: ['number'], due: ['date'], description: ['rich_text', 'title'], price: ['number'], productId: ['rich_text', 'number'], sharedBy: ['rich_text', 'title'], customer: ['relation'], invoiceNumber: ['rich_text', 'number', 'title'], supplier: ['rich_text', 'title'], invoiceDate: ['date'], subtotal: ['number'], tax: ['number'], total: ['number'], notes: ['rich_text', 'title'] };
+
 function gapRow(a) {
   const caught = a.caught === null || a.caught === undefined ? '<span class="pill">checking for missed messages…</span>'
     : typeof a.caught === 'number' ? `<span class="pill ${a.caught ? 'warn' : 'good'}">${a.caught ? `caught up ${a.caught} missed message${a.caught > 1 ? 's' : ''}` : 'nothing was missed'}</span>`
@@ -382,6 +465,7 @@ function evRow(a) {
       ${a.localPath ? `<button class="link" data-reveal="${esc(a.localPath)}">${icon('folder', 12)} Show file</button>` : ''}
       ${a.pending && !a.error && !a.note ? '<span class="pill">syncing…</span>' : ''}
       ${a.note ? `<span class="pill warn">${esc(a.note)}</span>` : ''}
+      ${a.extractionReview?.needsReview && !a.extractionReview.resolved ? `<button class="link" data-review="${esc(a.id)}">Review invoice fields</button>` : ''}
       ${a.error ? `<span class="err">${esc(a.error)}${a.pending && a.retryAt ? ` · retrying ${ago(new Date(a.retryAt).toISOString())}` : ''}</span>` : ''}
       ${a.pending && a.error ? `<button class="link" data-act="retry">Retry now</button><button class="link" data-dismiss="${esc(a.id)}">Dismiss</button>` : ''}
       ${canRefile ? `<select class="role refile" data-refile="${esc(a.id)}" title="Filed wrong? Move it"><option value="">Re-file as…</option>${REFILE.filter(([k]) => k !== a.kind).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select>` : ''}
@@ -443,13 +527,22 @@ async function loadContacts(refresh) {
 // --- events -----------------------------------------------------------------------------------
 
 document.addEventListener('click', async (e) => {
-  const t = e.target.closest('[data-nav],[data-act],[data-filter],[data-actf],[data-move],[data-ext],[data-reveal],[data-pause],[data-dismiss]');
+  const t = e.target.closest('[data-nav],[data-act],[data-filter],[data-actf],[data-move],[data-ext],[data-reveal],[data-pause],[data-dismiss],[data-review],[data-add-property]');
   if (!t) return;
   const d = t.dataset;
   if (d.nav) { S.view = d.nav; if (d.nav === 'chats' && !S.contacts && waReady()) loadContacts(); if (d.nav === 'settings') S.loginItem = await K.loginItem(); render(); $('#view').scrollTop = 0; return; }
   if (d.filter) { S.filter = d.filter; render(); return; }
   if (d.actf) { S.actFilter = d.actf; render(); return; }
   if (d.dismiss) return busy('dismiss', async () => { S.snap.outbox = await api('POST', '/api/outbox/dismiss', { id: d.dismiss }); });
+  if (d.review) { S.invoiceReviewId = d.review; renderModal(); return; }
+  if (d.addProperty) {
+    const [entity, field] = d.addProperty.split('.');
+    const spec = NOTION_DESTINATIONS[entity]?.fields.find((x) => x[0] === field);
+    const type = propertyTypeOptions(field)[0];
+    if (!spec || !type) return;
+    S.addProperty = { entity, field, name: spec[1], type };
+    return render();
+  }
   if (d.pause) {
     const sel = Object.keys(S.pickSel || {}).filter((k) => S.pickSel[k]);
     if (d.pause === 'pick') { S.pickWin = d.win; S.pickSel = {}; return render(); }
@@ -469,13 +562,128 @@ document.addEventListener('click', async (e) => {
     case 'connect': return busy('connect', () => api('POST', '/api/wa/connect'));
     case 'logout': return busy('logout', async () => { await api('POST', '/api/wa/logout'); S.contacts = null; toast('WhatsApp disconnected'); });
     case 'refresh': return busy('refresh', () => loadContacts(true));
-    case 'notion-connect': {
-      const token = $('#ntoken').value.trim();
-      if (!token) return toast('Paste your integration secret first', true);
-      return busy('nconnect', async () => { S.snap.notion = (await api('POST', '/api/notion/connect', { token })).notion; S.pages = null; toast('Your Kairos workspace is ready in Notion'); });
+    case 'notion-token-connect': {
+      const token = $('#ntoken')?.value.trim();
+      if (!token) return toast('Enter your Notion integration token first.', true);
+      return busy('ntoken', async () => {
+      const result = await api('POST', '/api/notion/token', { token });
+      S.snap.notion = result.notion;
+      S.notionSetupMode = null;
+      S.databases = null;
+      S.mappingDraft = null;
+      toast('Notion connected with your integration token. Choose a database setup.');
+      });
     }
+    case 'notion-refresh': return busy('nrefresh', async () => {
+      const result = await api('POST', '/api/notion/refresh');
+      S.snap = await api('GET', '/api/state');
+      S.databases = result.databases;
+      S.notionPages = result.pages;
+      toast(`Connection refreshed. Found ${result.databases.length} databases and ${result.pages.length} shared pages.`);
+    });
+    case 'notion-oauth': return busy('nconnect', async () => {
+      const { authorizationUrl } = await api('POST', '/api/notion/oauth/start');
+      await K.external(authorizationUrl);
+      toast('Approve Kairos in Notion, then return here.');
+      for (let i = 0; i < 300; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        const status = await api('GET', '/api/notion/oauth/status');
+        if (status.status === 'connected') {
+          S.snap = await api('GET', '/api/state');
+          S.databases = await api('GET', '/api/notion/databases');
+          S.mappingDraft = mappingDraftFromState();
+          for (const [entity, spec] of Object.entries(NOTION_DESTINATIONS)) {
+            if (S.mappingDraft.destinations[entity]) continue;
+            const db = S.databases.find((x) => x.title.toLowerCase() === spec.label.toLowerCase());
+            if (db) { S.mappingDraft.destinations[entity] = db.dataSourceId; guessEntityMapping(entity, db.dataSourceId); }
+          }
+          toast('Notion connected. Choose your databases.');
+          return;
+        }
+        if (status.status === 'error' || status.status === 'expired') throw new Error(status.error || 'Notion authorization expired. Start again.');
+      }
+      toast('Authorization is still pending. Finish the Notion approval and reload this screen.', true);
+    });
+    case 'notion-load-databases': return busy('ndbs', async () => {
+      S.databases = await api('GET', '/api/notion/databases');
+      S.mappingDraft ||= mappingDraftFromState();
+      for (const [entity, spec] of Object.entries(NOTION_DESTINATIONS)) {
+        if (S.mappingDraft.destinations[entity]) continue;
+        const db = S.databases.find((x) => x.title.toLowerCase() === spec.label.toLowerCase());
+        if (db) { S.mappingDraft.destinations[entity] = db.dataSourceId; guessEntityMapping(entity, db.dataSourceId); }
+      }
+      toast(`Found ${S.databases.length} shared database${S.databases.length === 1 ? '' : 's'}`);
+    });
+    case 'notion-mappings': {
+      S.notionSetupMode = 'map';
+      return busy('ndbs', async () => {
+      if (!S.databases) S.databases = await api('GET', '/api/notion/databases');
+      S.mappingDraft = mappingDraftFromState();
+      for (const [entity, sourceId] of Object.entries(S.mappingDraft.destinations)) {
+        if (!S.mappingDraft.fields[entity]) guessEntityMapping(entity, sourceId);
+      }
+      S.editNotionMappings = true;
+      });
+    }
+    case 'notion-show-create': {
+      S.notionSetupMode = 'create';
+      return busy('npages', async () => {
+      S.notionPages = await api('GET', '/api/notion/pages');
+      S.notionCreateParentId = '';
+      S.freshSetupTitle = `Kairos Test ${new Date().toLocaleString('sv-SE').slice(0, 16).replace(/:/g, '-')}`;
+      });
+    }
+    case 'notion-setup-back': S.notionSetupMode = null; S.editNotionMappings = false; return render();
+    case 'notion-create-schema': return busy('ncreate', async () => {
+      if (!S.notionCreateParentId) throw new Error('Choose a Notion page for the Kairos setup.');
+      if (!S.freshSetupTitle.trim()) throw new Error('Enter a name for this test page.');
+      const result = await api('POST', '/api/notion/setup/fresh', { parentId: S.notionCreateParentId, title: S.freshSetupTitle.trim() });
+      S.snap.notion = result.notion;
+      S.notionSetupMode = null;
+      S.databases = null;
+      S.mappingDraft = null;
+      toast(`Created and activated ${result.title}. Your other Notion databases are unchanged.`);
+    });
+    case 'notion-save-mapping': return busy('nmap', async () => {
+      if (!S.mappingDraft?.destinations?.contacts || !S.mappingDraft?.destinations?.employees) throw new Error('Choose both Contacts and Employees databases first.');
+      const destinations = Object.fromEntries(Object.entries(S.mappingDraft.destinations).filter(([, dataSourceId]) => dataSourceId).map(([entity, dataSourceId]) => [entity, { dataSourceId }]));
+      S.snap.notion = (await api('POST', '/api/notion/mapping', { destinations, fields: S.mappingDraft.fields || {} })).notion;
+      S.editNotionMappings = false;
+      S.notionSetupMode = null;
+      toast('Database mappings saved. New filings will use your selected properties.');
+    });
+    case 'notion-add-property': {
+      const draft = S.addProperty;
+      if (!draft?.name?.trim()) return toast('Enter a name for the new property.', true);
+      const dataSourceId = S.mappingDraft?.destinations?.[d.entity];
+      if (!dataSourceId) return toast('Choose a database first.', true);
+      return busy('nproperty', async () => {
+        const result = await api('POST', '/api/notion/property', { entity: d.entity, field: d.field, dataSourceId, name: draft.name, type: draft.type });
+        const db = S.databases.find((item) => item.dataSourceId === dataSourceId);
+        db?.properties.push({ ...result.property, options: [] });
+        S.mappingDraft.fields[d.entity] ||= {};
+        S.mappingDraft.fields[d.entity][d.field] = result.property.id;
+        S.addProperty = null;
+        toast(`${result.property.name} added and mapped.`);
+      });
+    }
+    case 'notion-cancel-property': S.addProperty = null; return render();
+    case 'invoice-review-close': S.invoiceReviewId = null; renderModal(); return;
+    case 'invoice-save': return busy('ireview', async () => {
+      const fields = Object.fromEntries([...document.querySelectorAll('[data-invoice-field]')].map((input) => [input.dataset.invoiceField, input.value]));
+      await api('POST', '/api/activity/invoice-review', { id: S.invoiceReviewId, action: 'save', fields });
+      S.invoiceReviewId = null;
+      S.snap = await api('GET', '/api/state');
+      toast('Invoice details saved. Kairos is filing the document.');
+    });
+    case 'invoice-attach-only': return busy('ireview', async () => {
+      await api('POST', '/api/activity/invoice-review', { id: S.invoiceReviewId, action: 'attach' });
+      S.invoiceReviewId = null;
+      S.snap = await api('GET', '/api/state');
+      toast('Filing the document without extracted invoice fields.');
+    });
     case 'notion-pages': return busy('npages', async () => { S.pages = await api('GET', '/api/notion/pages'); });
-    case 'notion-off': return busy('noff', async () => { await api('POST', '/api/notion/disconnect'); S.snap.notion = null; S.pages = null; });
+    case 'notion-off': return busy('noff', async () => { await api('POST', '/api/notion/disconnect'); S.snap.notion = null; S.pages = null; S.notionSetupMode = null; S.mappingDraft = null; S.databases = null; });
     case 'epsilon': return busy('eps', () => api('POST', '/api/epsilon/install'));
     case 'docs': return K.open(S.snap.docsDir);
     case 'stop': return busy('stop', async () => { await api('POST', '/api/shutdown'); toast('Kairos stopped. Open the Kairos app to start it again.'); });
@@ -503,6 +711,28 @@ document.addEventListener('click', async (e) => {
 document.addEventListener('change', async (e) => {
   const t = e.target;
   try {
+    if (t.dataset.notionParent !== undefined) { S.notionCreateParentId = t.value; return; }
+    if (t.dataset.propertyType !== undefined && S.addProperty) { S.addProperty.type = t.value; return; }
+    if (t.dataset.notionParent !== undefined) { S.notionCreateParentId = t.value; return; }
+    if (t.dataset.mapDestination) {
+      S.mappingDraft ||= mappingDraftFromState();
+      if (t.value) {
+        S.mappingDraft.destinations[t.dataset.mapDestination] = t.value;
+        guessEntityMapping(t.dataset.mapDestination, t.value);
+      } else {
+        delete S.mappingDraft.destinations[t.dataset.mapDestination];
+        delete S.mappingDraft.fields[t.dataset.mapDestination];
+      }
+      render();
+      return;
+    }
+    if (t.dataset.mapProperty) {
+      S.mappingDraft ||= mappingDraftFromState();
+      const fields = S.mappingDraft.fields[t.dataset.mapProperty] ||= {};
+      if (t.value) fields[t.dataset.field] = t.value;
+      else delete fields[t.dataset.field];
+      return;
+    }
     if (t.dataset.mon) {
       const c = S.contacts.find((x) => x.id === t.dataset.mon);
       c.monitored = t.checked;
@@ -541,6 +771,8 @@ document.addEventListener('change', async (e) => {
 document.addEventListener('input', (e) => {
   if (e.target.id === 'q') { S.q = e.target.value; renderList(); }
   if (e.target.id === 'aq') { S.aq = e.target.value; renderFeed(); }
+  if (e.target.hasAttribute('data-property-name') && S.addProperty) S.addProperty.name = e.target.value;
+  if (e.target.hasAttribute('data-fresh-title')) S.freshSetupTitle = e.target.value;
 });
 
 function stream() {

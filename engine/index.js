@@ -11,6 +11,7 @@ const epsilon = require('./epsilon');
 const notion = require('./notion');
 const { classify, parseWhen, norm, title: titleOf } = require('./classify');
 const { itemsFrom, amountFrom, whenPhrase, followUp, itemsText, namedOrder } = require('./details');
+const { extractInvoice } = require('./documents');
 const { mergeContacts, digits } = require('./contacts');
 const { windowFor, closeWindow, catchUpSince, slim, newerVersion } = require('./sync');
 
@@ -86,7 +87,8 @@ function patchActivity(id, patch) {
 
 const outboxSummary = () => ({
   pending: outbox.data.filter((j) => !j.waiting).length,
-  waiting: outbox.data.filter((j) => j.waiting).length,
+  waiting: outbox.data.filter((j) => j.waiting && !j.waitingReview).length,
+  review: outbox.data.filter((j) => j.waitingReview).length,
   nextAt: outbox.data.filter((j) => !j.waiting).map((j) => j.nextAt).sort((a, b) => a - b)[0] || null,
 });
 
@@ -101,12 +103,13 @@ function pauseSummary() {
 
 function snapshot() {
   const n = cfg.notion;
+  const destinations = n?.mapping?.destinations || n?.dbs;
   return {
     version: VERSION,
     platform: process.platform,
     wa: state.wa,
     waEngine: cfg.waEngine,
-    notion: n ? { workspace: n.workspace, ready: !!n.dbs, parent: n.parent?.title, homeUrl: n.homeUrl, dbs: n.dbs && Object.fromEntries(Object.entries(n.dbs).map(([k, v]) => [k, v.url])) } : null,
+    notion: n ? { workspace: n.workspace, ready: !!destinations && Object.keys(destinations).length > 0, mapped: !!n.mapping, mapping: n.mapping ? { destinations: n.mapping.destinations, fields: n.mapping.fields } : null, parent: n.parent?.title, homeUrl: n.homeUrl, dbs: destinations && Object.fromEntries(Object.entries(destinations).map(([k, v]) => [k, v.url])) } : null,
     epsilon: { ...epsilon.status(), enabled: cfg.epsilon.enabled },
     paused: cfg.paused,
     pauses: pauseSummary(),
@@ -122,6 +125,10 @@ function snapshot() {
   };
 }
 const pushHealth = () => broadcast('health', { health, outbox: outboxSummary(), pauses: pauseSummary(), paused: cfg.paused });
+const notionTargetsReady = () => {
+  const destinations = cfg.notion?.mapping?.destinations || cfg.notion?.dbs;
+  return !!destinations && Object.keys(destinations).length > 0;
+};
 
 // --- WhatsApp session -----------------------------------------------------------------------
 
@@ -340,7 +347,7 @@ async function saveMedia(chatId, who, m) {
 // Re-runs the idempotent Notion setup: recreates deleted databases, adds missing columns.
 async function healNotion() {
   if (!cfg.notion?.token || !cfg.notion.parent) return;
-  Object.assign(cfg.notion, await notion.ensure(cfg.notion.token, cfg.notion.parent));
+  Object.assign(cfg.notion, await notion.ensure(cfg.notion.token, cfg.notion.parent, { useParentAsHome: !!cfg.notion.parent.useParentAsHome }));
   config.save();
 }
 const notionGone = (e) => e.code === 'object_not_found' || /archived|in_trash|Could not find/i.test(e.message || '');
@@ -355,7 +362,7 @@ async function fileToNotion(kind, chatId, who, ev, file) {
   try {
     let r;
     try { r = await logger[kind](chatId, who, ev, file); } catch (e) {
-      if (!notionGone(e)) throw e;
+      if (!notionGone(e) || cfg.notion?.mapping) throw e;
       log('notion target missing, healing', e.message);
       delete cfg.people[chatId]; // the person's page may be the thing that was deleted
       await healNotion();
@@ -374,7 +381,24 @@ async function runJob(job) {
     patchActivity(job.id, { localPath: f.localPath, title: f.name });
   }
   if (job.file?.duplicate) return { note: `Same file as one received ${new Date(job.file.duplicate).toLocaleDateString()} — not filed twice` };
-  if (!cfg.notion?.dbs) throw Object.assign(new Error('Waiting for Notion'), { waiting: true });
+  let invoiceLike = job.ev.kind === 'document' && /\b(invoice|bill|receipt|quotation|quote|tax invoice)\b/i.test(`${job.msg?.body || ''} ${job.file?.name || ''}`);
+  const isPdf = job.ev.kind === 'document' && job.file?.mimetype === 'application/pdf';
+  if ((invoiceLike || isPdf) && !job.ev.invoiceApproved && !job.ev.invoiceExtraction && job.file) {
+    try { job.ev.invoiceExtraction = await extractInvoice(job.file); }
+    catch (e) { job.ev.invoiceExtraction = { supported: job.file.mimetype === 'application/pdf', fields: {}, confidence: 0, needsReview: true, textAvailable: false, error: String(e.message || 'PDF text could not be read').slice(0, 160) }; }
+    invoiceLike ||= !!job.ev.invoiceExtraction.invoiceLike;
+    if (invoiceLike) {
+      patchActivity(job.id, { extractionReview: job.ev.invoiceExtraction });
+      if (!job.ev.invoiceExtraction.needsReview) {
+        job.ev.invoice = Object.fromEntries(Object.entries(job.ev.invoiceExtraction.fields || {}).map(([key, field]) => [key, field.value]));
+        job.ev.invoiceApproved = true;
+      }
+    }
+  }
+  if (invoiceLike && job.ev.invoiceExtraction?.needsReview && !job.ev.invoiceApproved) {
+    throw Object.assign(new Error('Review the extracted invoice fields before filing'), { waiting: true, waitingReview: true });
+  }
+  if (!notionTargetsReady()) throw Object.assign(new Error('Waiting for Notion'), { waiting: true });
   const file = job.file && { ...job.file, buffer: fs.readFileSync(job.file.localPath) };
   const r = await fileToNotion(job.ev.method || job.ev.kind, job.chatId, job.who, job.ev, file);
   // A document that belongs to an earlier order also gets a pointer on that order's page.
@@ -396,7 +420,8 @@ async function attempt(job) {
     if (!outbox.data.includes(job)) outbox.data.push(job);
     if (e.waiting) {
       job.waiting = true;
-      patchActivity(job.id, { pending: true, error: null, note: 'Waiting for Notion — files itself once you connect' });
+      job.waitingReview = !!e.waitingReview;
+      patchActivity(job.id, { pending: true, error: null, note: e.waitingReview ? 'Review the extracted invoice details to continue filing' : 'Waiting for Notion setup — connect and choose databases to continue filing' });
     } else {
       job.waiting = false;
       job.attempts = (job.attempts || 0) + 1;
@@ -415,7 +440,8 @@ async function attempt(job) {
 function retryOutbox(force) {
   const now = Date.now();
   for (const job of outbox.data) {
-    if (job.waiting ? !cfg.notion?.dbs : !force && job.nextAt > now) continue;
+    if (job.waitingReview) continue;
+    if (job.waiting ? !notionTargetsReady() : !force && job.nextAt > now) continue;
     enqueue(() => attempt(job));
   }
 }
@@ -485,7 +511,7 @@ async function refile(id, kind) {
   if (!['meeting', 'order', 'important', 'noise'].includes(kind) || e.kind === 'document') throw Object.assign(new Error('This item cannot be re-filed'), { status: 400 });
   if (e.pending) throw Object.assign(new Error('Still syncing — try again in a moment'), { status: 409 });
   learn(e.text || e.title, kind);
-  if (cfg.notion?.dbs && e.undo?.length) await logger.undo(e.undo);
+  if (notionTargetsReady() && e.undo?.length) await logger.undo(e.undo);
   const counter = { meeting: 'meetings', order: 'orders' };
   if (counter[e.kind]) cfg.stats[counter[e.kind]] = Math.max(0, cfg.stats[counter[e.kind]] - 1);
   if (kind === 'noise') {
@@ -713,6 +739,18 @@ function onHook(raw, sig) {
 // --- HTTP API for the window ----------------------------------------------------------------
 
 const bad = (msg, status = 400) => Object.assign(new Error(msg), { status });
+const OAUTH_BROKER = String(process.env.KAIROS_OAUTH_BROKER_URL || config.PKG.kairos?.notionOAuthBroker || '').replace(/\/$/, '');
+
+async function brokerRequest(path, method = 'GET', body) {
+  if (!OAUTH_BROKER) throw bad('Notion OAuth callback is not configured for this build yet', 503);
+  const response = await fetch(`${OAUTH_BROKER}${path}`, {
+    method, headers: { 'Content-Type': 'application/json' },
+    ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(15000),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw bad(result.error || `OAuth service returned ${response.status}`, 502);
+  return result;
+}
 
 const routes = {
   'GET /api/state': () => snapshot(),
@@ -737,7 +775,7 @@ const routes = {
     config.save();
     // The person's page appears in Contacts/Employees right away, and moves when the role changes.
     const who = cfg.monitored[chatId];
-    if (who && cfg.notion?.dbs && (!prev || prev.role !== who.role)) enqueue(() => logger.person(chatId, who).then((p) => broadcast('person', { chatId, url: p.url, db: p.db })).catch((e) => log('person', e.message)));
+    if (who && notionTargetsReady() && (!prev || prev.role !== who.role)) enqueue(() => logger.person(chatId, who).then((p) => broadcast('person', { chatId, url: p.url, db: p.db })).catch((e) => log('person', e.message)));
     return { monitored: Object.keys(cfg.monitored).length };
   },
   'POST /api/pause': ({ paused }) => { setPaused(paused); return { paused: cfg.paused, pauses: pauseSummary() }; },
@@ -753,6 +791,39 @@ const routes = {
     return outboxSummary();
   },
   'POST /api/activity/refile': ({ id, kind }) => refile(id, kind),
+  'POST /api/activity/invoice-review': ({ id, action, fields = {} }) => {
+    const job = outbox.data.find((x) => x.id === id);
+    if (!job?.waitingReview) throw bad('This invoice is no longer waiting for review', 409);
+    if (action === 'attach') {
+      job.ev.invoice = null;
+      job.ev.invoiceApproved = true;
+    } else if (action === 'save') {
+      const clean = {};
+      for (const key of ['invoiceNumber', 'supplier', 'invoiceDate', 'subtotal', 'tax', 'total', 'due']) {
+        const value = fields[key];
+        if (value === undefined || value === null || String(value).trim() === '') continue;
+        if (['subtotal', 'tax', 'total'].includes(key)) {
+          const number = Number(value);
+          if (!Number.isFinite(number)) throw bad(`${key} must be a number`);
+          clean[key] = number;
+        } else {
+          const text = String(value).trim().slice(0, 300);
+          if (['invoiceDate', 'due'].includes(key) && !/^\d{4}-\d{2}-\d{2}$/.test(text)) throw bad(`${key} must use YYYY-MM-DD`);
+          clean[key] = text;
+        }
+      }
+      job.ev.invoice = clean;
+      job.ev.invoiceApproved = true;
+    } else throw bad('Choose whether to save the reviewed fields or attach the file only');
+    job.waitingReview = false;
+    job.waiting = false;
+    job.nextAt = 0;
+    if (job.ev.invoiceExtraction) job.ev.invoiceExtraction = { ...job.ev.invoiceExtraction, resolved: true, approved: action === 'save' };
+    patchActivity(id, { extractionReview: job.ev.invoiceExtraction || null, pending: true, error: null, note: 'Invoice review complete — filing now' });
+    outbox.save();
+    enqueue(() => attempt(job));
+    return { accepted: true };
+  },
   'POST /api/catchup': () => { catchUp('manual'); return health.catchup; },
   'POST /api/wa/connect': async () => { await ensureSession({ start: true }); setTimeout(refreshQr, 4000); return state.wa; },
   'POST /api/wa/logout': async () => {
@@ -775,7 +846,137 @@ const routes = {
     openwa.restart(cfg, log).then(() => boot({ start: true })).catch((e) => log('engine switch', e.stack));
     return { waEngine: cfg.waEngine };
   },
-  // One step: validate the secret, pick where Kairos lives, build (or reuse) the four databases.
+  'POST /api/notion/oauth/start': async () => {
+    if (!OAUTH_BROKER) throw bad('Notion OAuth callback is not configured for this build yet', 503);
+    const nonce = crypto.randomBytes(32).toString('hex');
+    const r = await brokerRequest('/oauth/notion/start', 'POST', { nonce });
+    let auth;
+    try { auth = new URL(r.authorizationUrl); } catch { throw bad('OAuth service returned an invalid authorization URL', 502); }
+    if (auth.protocol !== 'https:' || auth.hostname !== 'api.notion.com') throw bad('OAuth service returned an unexpected authorization URL', 502);
+    cfg.notionOAuthPending = { nonce, startedAt: Date.now() };
+    cfg.notionOAuthResult = null;
+    config.save();
+    return { authorizationUrl: auth.toString() };
+  },
+  'GET /api/notion/oauth/status': async () => {
+    const pending = cfg.notionOAuthPending;
+    if (pending && Date.now() - pending.startedAt > 10 * 60_000) { cfg.notionOAuthPending = null; config.save(); return { status: 'expired' }; }
+    return pending ? { status: 'pending' } : cfg.notionOAuthResult || { status: cfg.notion?.token ? 'connected' : 'idle' };
+  },
+  'POST /api/notion/oauth/complete': async ({ nonce, accessToken, error }) => {
+    const pending = cfg.notionOAuthPending;
+    if (!pending || typeof nonce !== 'string' || nonce !== pending.nonce) throw bad('This Notion authorization attempt is no longer active', 409);
+    if (Date.now() - pending.startedAt > 10 * 60_000) { cfg.notionOAuthPending = null; config.save(); throw bad('This Notion authorization attempt expired', 410); }
+    if (error) {
+      cfg.notionOAuthPending = null;
+      cfg.notionOAuthResult = { status: 'error', error: String(error).slice(0, 200) };
+      config.save();
+      return cfg.notionOAuthResult;
+    }
+    if (typeof accessToken !== 'string' || !accessToken || accessToken.length > 4096) throw bad('Notion did not return a valid access token');
+    const connected = await notion.connect(accessToken);
+    const changedWorkspace = cfg.notion?.workspace && cfg.notion.workspace !== connected.workspace;
+    cfg.notion = { token: accessToken, workspace: connected.workspace, mode: 'mapped', mapping: null, dbs: null, connectedAt: new Date().toISOString() };
+    if (changedWorkspace) cfg.people = {};
+    cfg.notionOAuthPending = null;
+    cfg.notionOAuthResult = { status: 'connected', workspace: connected.workspace };
+    config.save();
+    notionStatus(true);
+    broadcast('state', snapshot());
+    return cfg.notionOAuthResult;
+  },
+  'POST /api/notion/token': async ({ token }) => {
+    token = String(token || '').trim();
+    if (!token) throw bad('Enter your Notion internal integration token');
+    const connected = await notion.connect(token);
+    const changedWorkspace = cfg.notion?.workspace && cfg.notion.workspace !== connected.workspace;
+    cfg.notion = { token, workspace: connected.workspace, mode: 'mapped', mapping: null, dbs: null, connectedAt: new Date().toISOString() };
+    if (changedWorkspace) cfg.people = {};
+    cfg.notionOAuthPending = null;
+    cfg.notionOAuthResult = { status: 'connected', workspace: connected.workspace, method: 'token' };
+    config.save();
+    notionStatus(true);
+    broadcast('state', snapshot());
+    return { notion: snapshot().notion, pages: connected.pages };
+  },
+  'POST /api/notion/refresh': async () => {
+    if (!cfg.notion?.token) throw bad('Connect Notion first');
+    try {
+      const [connected, databases] = await Promise.all([
+        notion.connect(cfg.notion.token),
+        notion.listDatabases(cfg.notion.token),
+      ]);
+      if (cfg.notion.workspace && cfg.notion.workspace !== connected.workspace) {
+        // Never keep database IDs from one workspace after credentials resolve to another.
+        cfg.people = {};
+        cfg.notion = {
+          token: cfg.notion.token,
+          workspace: connected.workspace,
+          mode: 'mapped',
+          mapping: null,
+          dbs: null,
+          connectedAt: new Date().toISOString(),
+        };
+      } else {
+        cfg.notion.workspace = connected.workspace;
+      }
+      config.save();
+      notionStatus(true);
+      if (notionTargetsReady()) retryOutbox(true);
+      broadcast('state', snapshot());
+      return { workspace: connected.workspace, pages: connected.pages, databases };
+    } catch (e) {
+      notionStatus(false, e.message);
+      throw e;
+    }
+  },
+  'GET /api/notion/databases': async () => {
+    if (!cfg.notion?.token) throw bad('Connect Notion first');
+    return notion.listDatabases(cfg.notion.token);
+  },
+  'POST /api/notion/property': async ({ entity, field, dataSourceId, name, type }) => {
+    if (!cfg.notion?.token) throw bad('Connect Notion first');
+    const fieldsByEntity = {
+      contacts: ['phone', 'whatsappId', 'lastActivity', 'meetingRequest', 'meetingDate', 'documentCount'],
+      employees: ['phone', 'whatsappId', 'lastActivity', 'role', 'department', 'meetingRequest', 'meetingDate', 'documentCount'],
+      orders: ['customer', 'items', 'status', 'orderDate', 'from', 'whatsappOrderId', 'amount', 'due'],
+      products: ['description', 'price', 'productId', 'sharedBy'],
+      invoices: ['invoiceNumber', 'supplier', 'invoiceDate', 'subtotal', 'tax', 'total', 'due', 'customer', 'notes'],
+    };
+    if (!fieldsByEntity[entity]?.includes(field)) throw bad('This Kairos field cannot create a Notion property');
+    name = String(name || '').trim().slice(0, 80);
+    if (!name) throw bad('Enter a name for the new property');
+    if (!notion.FIELD_TYPES[field]?.has(type) || type === 'title') throw bad(`Choose a supported property type for ${field}`);
+    const databases = await notion.listDatabases(cfg.notion.token);
+    const source = databases.find((db) => db.dataSourceId === dataSourceId);
+    if (!source) throw bad('That database is no longer available. Refresh the list and try again.', 404);
+    const existing = source.properties.find((p) => p.name.toLowerCase() === name.toLowerCase());
+    if (existing) throw bad(`A property named “${existing.name}” already exists. Select it from the mapping list.`);
+    let relationDataSourceId;
+    if (type === 'relation') {
+      const relationEntity = field === 'products' ? 'products' : 'contacts';
+      const target = cfg.notion.mapping?.destinations?.[relationEntity] || cfg.notion.dbs?.[relationEntity];
+      relationDataSourceId = target?.dataSourceId || target?.ds;
+      if (!relationDataSourceId) throw bad(`Choose the ${relationEntity} database before adding this relation`);
+    }
+    const property = await notion.addDataSourceProperty(cfg.notion.token, { dataSourceId, name, type, relationDataSourceId });
+    return { property: { ...property, relation: relationDataSourceId ? { dataSourceId: relationDataSourceId } : null } };
+  },
+  'POST /api/notion/mapping': async ({ destinations, fields }) => {
+    if (!cfg.notion?.token) throw bad('Connect Notion first');
+    const databases = await notion.listDatabases(cfg.notion.token);
+    const mapping = notion.validateMappings(databases, { destinations, fields });
+    if (!mapping.destinations.contacts || !mapping.destinations.employees) throw bad('Map both Contacts and Employees destinations before enabling Notion filing');
+    const previous = cfg.notion.mapping?.destinations || Object.fromEntries(Object.entries(cfg.notion.dbs || {}).map(([key, value]) => [key, { dataSourceId: value.dataSourceId || value.ds }]));
+    const changedPeopleDestinations = ['contacts', 'employees'].some((key) => previous[key]?.dataSourceId !== mapping.destinations[key]?.dataSourceId);
+    cfg.notion = { ...cfg.notion, mode: 'mapped', mapping };
+    if (changedPeopleDestinations) cfg.people = {};
+    config.save();
+    notionStatus(true);
+    retryOutbox(true);
+    return { notion: snapshot().notion };
+  },
+  // Legacy internal-token flow remains available for existing installations and the generated Kairos schema.
   'POST /api/notion/connect': async ({ token, pageId }) => {
     token = String(token || cfg.notion?.token || '').trim();
     if (!token) throw bad('Paste your Notion integration secret first');
@@ -790,7 +991,29 @@ const routes = {
     retryOutbox(true); // everything that waited for Notion files itself now
     return { notion: snapshot().notion, pages: r.pages };
   },
-  'POST /api/notion/disconnect': () => { cfg.notion = null; cfg.people = {}; config.save(); return {}; },
+  'POST /api/notion/setup/fresh': async ({ parentId, title }) => {
+    if (!cfg.notion?.token) throw bad('Connect Notion first');
+    const name = String(title || '').trim().slice(0, 80);
+    if (!name) throw bad('Name this new Kairos database set');
+    const r = await notion.connect(cfg.notion.token);
+    const parent = r.pages.find((page) => page.id === parentId);
+    if (!parent) throw bad('Choose a Notion page shared with Kairos');
+    if (r.pages.some((page) => page.title.toLowerCase() === name.toLowerCase())) throw bad('A shared page already has that name. Choose a distinct name for this test set.');
+    const setup = await notion.createFreshSetup(cfg.notion.token, parent, name);
+    cfg.notion = {
+      token: cfg.notion.token, workspace: r.workspace, mode: 'generated',
+      parent: { id: setup.homeId, title: setup.title, top: false, useParentAsHome: true },
+      homeId: setup.homeId, homeUrl: setup.homeUrl, dbs: setup.dbs,
+      connectedAt: cfg.notion.connectedAt || new Date().toISOString(),
+    };
+    cfg.people = {};
+    config.save();
+    notionStatus(true);
+    retryOutbox(true);
+    broadcast('state', snapshot());
+    return { notion: snapshot().notion, homeUrl: setup.homeUrl, title: setup.title };
+  },
+  'POST /api/notion/disconnect': () => { cfg.notion = null; cfg.notionOAuthPending = null; cfg.notionOAuthResult = null; cfg.people = {}; config.save(); return {}; },
   'GET /api/notion/pages': async () => {
     if (!cfg.notion?.token) throw bad('Connect Notion first');
     return (await notion.connect(cfg.notion.token)).pages;
@@ -841,6 +1064,14 @@ function serveUi(res, pathname) {
   res.end(body);
 }
 
+function serveNotionOAuthReturn(res) {
+  const body = `<!doctype html><html><head><meta charset="utf-8" /><meta name="kairos-token" content="${cfg.token}" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>Finish Notion connection</title></head><body style="font:16px system-ui;max-width:560px;margin:15vh auto;padding:24px;color:#26221e"><h1>Finishing Notion connection…</h1><p id="status">Sending the authorization result to Kairos on this computer.</p><script>
+  (async()=>{const status=document.getElementById('status');const raw=location.hash.slice(1);history.replaceState(null,'',location.pathname);try{const bytes=Uint8Array.from(atob(raw.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));const data=JSON.parse(new TextDecoder().decode(bytes));const token=document.querySelector('meta[name="kairos-token"]').content;const r=await fetch('/api/notion/oauth/complete',{method:'POST',headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(data)});const result=await r.json();if(!r.ok)throw new Error(result.error||'Could not finish connection');status.textContent=result.status==='connected'?'Notion is connected. Return to Kairos to choose your databases.':result.error||'Authorization was cancelled. Return to Kairos and try again.'}catch(e){status.textContent=e.message||'Could not finish connection. Return to Kairos and try again.'}})();
+  </script></body></html>`;
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' });
+  res.end(body);
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
@@ -848,6 +1079,7 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (url.pathname === '/health') return send(200, { ok: true, app: 'kairos', version: VERSION, pid: process.pid });
+    if (req.method === 'GET' && url.pathname === '/oauth/notion/return') return serveNotionOAuthReturn(res);
     if (req.method === 'GET' && !url.pathname.startsWith('/api/') && url.pathname !== '/events') return serveUi(res, url.pathname);
     if (url.pathname === '/hook' && req.method === 'POST') {
       const ok = onHook(await readBody(req), req.headers['x-openwa-signature']);
@@ -900,7 +1132,7 @@ server.listen(PORTS.engine, '127.0.0.1', async () => {
   log(`engine ${VERSION} listening on ${PORTS.engine}`);
   if (alive.data.at) addGap(alive.data.at, Date.now(), 'Kairos was not running');
   // First run under the desktop shell: start at login by default, so monitoring survives reboots.
-  if (process.env.KAIROS_SHELL === 'tauri' && !cfg.autostartSet) { try { autostart(true); cfg.autostartSet = true; config.save(); } catch (e) { log('autostart', e.message); } }
+  if (process.env.KAIROS_SHELL === 'tauri' && !process.env.KAIROS_DEV && !cfg.autostartSet) { try { autostart(true); cfg.autostartSet = true; config.save(); } catch (e) { log('autostart', e.message); } }
   // First run: set up Epsilon in the background so the user never has to.
   if (cfg.epsilon.enabled && !epsilon.installed()) epsilon.install((s) => broadcast('epsilon', { ...s, enabled: cfg.epsilon.enabled }));
   healNotion().then(() => cfg.notion && notionStatus(true), (e) => { log('notion heal', e.message); if (cfg.notion) notionStatus(false, e.message); }); // databases deleted while Kairos was off
