@@ -6,6 +6,7 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -59,3 +60,4 @@ jobs:
           files: |
             Kairos-mac.tar.gz
             install.sh
+            src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
